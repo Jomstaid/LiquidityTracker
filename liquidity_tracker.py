@@ -75,7 +75,7 @@ def rpc(method, params):
         try:
             r = requests.post(url, json={
                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
-            }, timeout=10)
+            }, timeout=6)
             out = r.json()
             if "result" in out:
                 return out["result"]
@@ -329,12 +329,15 @@ def _save_chat_id(cid):
 
 
 def poll_updates(offset):
+    """Long-poll: waits up to POLL_INTERVAL, returns instantly on input."""
     global notifications_on, CHAT_ID
     try:
         r = requests.get(f"{TG_API}/getUpdates",
-                         params={"offset": offset, "timeout": 0}, timeout=10)
+                         params={"offset": offset, "timeout": POLL_INTERVAL},
+                         timeout=POLL_INTERVAL + 10)
         updates = r.json().get("result", [])
     except Exception:
+        time.sleep(2)
         return offset
 
     for u in updates:
@@ -400,12 +403,11 @@ def main():
 
     offset = 0
     while True:
-        offset = poll_updates(offset)
+        offset = poll_updates(offset)   # paces the loop; wakes instantly on input
         latest = block_number()
         if latest and latest > last:
             scan(last + 1, latest)
             last = latest
-        time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":
