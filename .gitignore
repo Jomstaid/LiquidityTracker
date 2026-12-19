@@ -1,3 +1,4 @@
 .env
 tracker.log
+state.json
 __pycache__/

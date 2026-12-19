@@ -67,6 +67,26 @@ notifications_on = True
 last_block = 0
 start_time = time.time()
 
+STATE_FILE = "state.json"
+last_event = None          # last liquidity event seen, persisted to state.json
+
+
+def load_state():
+    global last_event
+    try:
+        import json
+        last_event = json.load(open(STATE_FILE, encoding="utf-8")).get("last_event")
+    except Exception:
+        last_event = None
+
+
+def save_state():
+    try:
+        import json
+        json.dump({"last_event": last_event}, open(STATE_FILE, "w"))
+    except Exception:
+        pass
+
 # ------------------------------------------------------------------ helpers
 
 def rpc(method, params):
@@ -196,13 +216,27 @@ def dashboard_text():
         a = stats.get(key)
         if a:
             parts.append(
-                f"<b>{label}</b>\n"
+                f"📊 <b>{label}</b>\n"
                 f"├ Price: <b>${a['token_price_usd']}</b>\n"
                 f"├ FDV: {fmt_usd(float(a['fdv_usd']))}\n"
                 f"└ TVL: {fmt_usd(float(a['reserve_in_usd']))}"
             )
         else:
-            parts.append(f"<b>{label}</b>\n└ stats unavailable")
+            parts.append(f"📊 <b>{label}</b>\n└ stats unavailable")
+    if last_event:
+        icon = "🟢" if last_event["added"] else "🔴"
+        act = "ADDED" if last_event["added"] else "REMOVED"
+        if last_event.get("test"):
+            act += " · TEST"
+        when = time.strftime("%d %b %Y · %H:%M", time.localtime(last_event["ts"]))
+        parts.append(
+            f"🕐 <b>Last liquidity tx</b>\n"
+            f"├ {icon} {act} ≈ {fmt_usd(last_event['usd'])}\n"
+            f"├ {when}\n"
+            f"└ <a href=\"https://bscscan.com/tx/{last_event['tx']}\">view tx</a>"
+        )
+    else:
+        parts.append("🕐 <b>Last liquidity tx</b>\n└ none detected yet")
     return "\n".join(parts)
 
 
@@ -304,6 +338,10 @@ def scan(from_block, to_block):
         else:
             continue
 
+        global last_event
+        last_event = {"added": added, "usd": usd, "tx": tx,
+                      "ts": int(time.time()), "pool": name}
+        save_state()
         print(f"{'ADD' if added else 'REMOVE'} {name}: {fmt_usd(usd)} tx={tx}")
         if notifications_on and usd >= MIN_ALERT_USD:
             alert(added, name, key, stats, usd, emya_amt, usdt_amt, tx)
@@ -371,9 +409,14 @@ def poll_updates(offset):
             if data == "refresh":
                 edit(mid, dashboard_text(), menu_kb())
             elif data == "test":
+                global last_event
+                last_event = {"added": True, "usd": 12450.0,
+                              "tx": "0x" + "0" * 64, "ts": int(time.time()),
+                              "pool": "EMYA/USDT (PancakeSwap V3)", "test": True}
+                save_state()
                 alert(True, "EMYA/USDT (PancakeSwap V3)", V3_POOL.lower(),
                       get_pool_stats(), 12450.0, 340_000.0, 6230.0,
-                      "0x" + "0" * 64, test=True)
+                      last_event["tx"], test=True)
             elif data == "price":
                 cmd_price()
             elif data == "status":
@@ -416,6 +459,7 @@ def main():
     if not CHAT_ID:
         print("no CHAT_ID yet - send /start to your bot to link it")
 
+    load_state()
     last = block_number()
     if last is None:
         sys.exit("Could not reach any BSC RPC endpoint")
