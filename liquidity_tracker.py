@@ -449,8 +449,11 @@ def decode_log(log, stats):
     """Turn a raw log into an event dict, or None if not one of ours."""
     addr = log["address"].lower()
     d = log["data"]
+    t0 = log["topics"][0].lower()
     if addr == V3_POOL.lower():
-        added = log["topics"][0].lower() == TOPIC_V3_MINT
+        if t0 not in (TOPIC_V3_MINT.lower(), TOPIC_V3_BURN.lower()):
+            return None            # Swap/Initialize/Collect etc are not LP events
+        added = t0 == TOPIC_V3_MINT.lower()
         # PCS V3 Mint data = (sender, amount, amount0, amount1): sender is
         # non-indexed so amounts sit at words 2-3; Burn has no sender word.
         off = 1 if added else 0
@@ -458,6 +461,7 @@ def decode_log(log, stats):
         tok_amt = word(d, 2 + off) / 10 ** DEC_TOK    # token1
         pool_key, name = V3_POOL.lower(), "PancakeSwap V3"
     elif addr == V4_MANAGER.lower() and \
+            t0 == TOPIC_V4_MODIFY.lower() and \
             len(log["topics"]) > 1 and log["topics"][1].lower() == V4_POOL_ID.lower():
         tick_lo, tick_hi, liq_delta = word(d, 0), word(d, 1), word(d, 2)
         added = liq_delta > 0
@@ -490,11 +494,11 @@ def _push_event(ev):
     save_state()
 
 
-def sqd_logs(log_filters, to_block):
-    """Query the free SQD archive: full history in one request.
-    Returns [(block_number, block_ts, log_dict)] or None if overloaded."""
+def _sqd_query(log_filters, lo, hi):
+    """One SQD chunk; response is size-capped (~7k blocks) so callers must
+    paginate. Returns ([(bn, ts, log)], last_block) or (None, 0) on failure."""
     body = {
-        "type": "evm", "fromBlock": 0, "toBlock": to_block,
+        "type": "evm", "fromBlock": lo, "toBlock": hi,
         "logs": log_filters,
         "fields": {
             "log": {"logIndex": True, "transactionHash": True, "address": True,
@@ -502,23 +506,40 @@ def sqd_logs(log_filters, to_block):
             "block": {"number": True, "timestamp": True},
         },
     }
-    for attempt in range(6):
+    for attempt in range(10):
         try:
             r = requests.post(SQD_STREAM, json=body, timeout=90)
             if r.status_code == 200 and '"error"' not in r.text[:400]:
-                out = []
+                out, lastb = [], 0
                 for line in r.text.strip().splitlines():
                     b = json.loads(line)
-                    hdr = b.get("header", {})
+                    lastb = b["header"]["number"]
                     for lg in b.get("logs", []):
-                        lg["blockNumber"] = hex(hdr.get("number", 0))
-                        out.append((hdr.get("number", 0),
-                                    hdr.get("timestamp", 0), lg))
-                return out
+                        lg["blockNumber"] = hex(lastb)
+                        out.append((lastb, b["header"]["timestamp"], lg))
+                return out, lastb
         except Exception:
             pass
-        time.sleep(10 * (attempt + 1))
-    return None
+        time.sleep(3 + attempt * 2)
+    return None, 0
+
+
+def sqd_logs(log_filters, lo, hi):
+    """All matching logs in [lo, hi] via the free SQD archive, paginating
+    through its response-size cap. Returns [(bn, ts, log)] or None on stall."""
+    out, pos, stalls = [], lo, 0
+    while pos <= hi and stalls < 3:
+        chunk, lastb = _sqd_query(log_filters, pos, hi)
+        if not lastb or lastb < pos:
+            stalls += 1
+            time.sleep(10)
+            continue
+        stalls = 0
+        out += chunk
+        pos = lastb + 1
+        if pos % 1_000_000 < 8_000:
+            print(f"sqd indexing... reached block {lastb:,} ({len(out)} events)")
+    return out if pos > hi else None
 
 
 def scan_range(fb, tb, stats):
@@ -590,53 +611,53 @@ def backfill():
         _ts_logs(bscscan_logs(V4_MANAGER, TOPIC_V4_MODIFY, V4_POOL_ID) or [], stats)
         index_done = True
     else:
-        # instant path: SQD public archive, full history in one query
+        # primary: paginated SQD public archive - full history, ~7k
+        # blocks per chunk, proven complete for this pool
         logs = sqd_logs([
             {"address": [V3_POOL],
              "topic0": [TOPIC_V3_MINT, TOPIC_V3_BURN]},
             {"address": [V4_MANAGER],
              "topic0": [TOPIC_V4_MODIFY], "topic1": [V4_POOL_ID]},
-        ], head)
+        ], head - HISTORY_DEPTH, head)
         if logs is not None:
             for _, ts, lg in logs:
                 ev = decode_log(lg, stats)
                 if ev:
                     ev["ts"] = ts
                     _push_event(ev)
-        # targeted indexing: bisect the pool's liquidity() across history to
-        # find blocks where it changed, then pull logs only at those blocks
-        trans = _liquidity_transitions(head - HISTORY_DEPTH, head)
-        print(f"{len(trans)} liquidity transitions found")
-        check = list(trans)
-        cb = _creation_block(head - HISTORY_DEPTH, head)
-        if cb:                      # creation mint can sit out-of-range,
-            check += list(range(cb, cb + 10))   # invisible to liquidity()
-        for tb in check:
-            for lg in _block_pool_logs(tb):
-                ev = decode_log(lg, stats)
-                if ev:
-                    ev["ts"] = block_ts(int(lg["blockNumber"], 16))
-                    _push_event(ev)
+            index_done = True
+        else:
+            # fallback: bisect liquidity() + creation scan + resumable
+            # RPC walk (archive getLogs capped at ~1000-block windows)
+            trans = _liquidity_transitions(head - HISTORY_DEPTH, head)
+            print(f"{len(trans)} liquidity transitions found")
+            check = list(trans)
+            cb = _creation_block(head - HISTORY_DEPTH, head)
+            if cb:                      # creation mint can sit out-of-range,
+                check += list(range(cb, cb + 10))   # invisible to liquidity()
+            for tb in check:
+                for lg in _block_pool_logs(tb):
+                    ev = decode_log(lg, stats)
+                    if ev:
+                        ev["ts"] = block_ts(int(lg["blockNumber"], 16))
+                        _push_event(ev)
 
-        # exhaustive verification: resumable walk over the pool's whole life
-        # (free archive RPCs cap windows at ~1000 blocks; out-of-range
-        # mints/burns don't move liquidity(), so only a full sweep catches all)
-        lo = cb or (head - HISTORY_DEPTH)
-        hi = index_floor or head
-        while hi > lo:
-            fb = max(lo, hi - 999)
-            for lg in _scan_window(fb, hi):
-                ev = decode_log(lg, stats)
-                if ev:
-                    ev["ts"] = block_ts(ev["block"])
-                    _push_event(ev)
-            index_floor = fb - 1
-            hi = fb - 1
-            if (head - index_floor) % 100_000 < 1_000:
-                save_state()
-                pct = 100 * (head - index_floor) / (head - lo)
-                print(f"deep indexing... {pct:.0f}% ({len(events)} events)")
-        index_done = True
+            lo = cb or (head - HISTORY_DEPTH)
+            hi = index_floor or head
+            while hi > lo:
+                fb = max(lo, hi - 999)
+                for lg in _scan_window(fb, hi):
+                    ev = decode_log(lg, stats)
+                    if ev:
+                        ev["ts"] = block_ts(ev["block"])
+                        _push_event(ev)
+                index_floor = fb - 1
+                hi = fb - 1
+                if (head - index_floor) % 100_000 < 1_000:
+                    save_state()
+                    pct = 100 * (head - index_floor) / (head - lo)
+                    print(f"deep indexing... {pct:.0f}% ({len(events)} events)")
+            index_done = True
 
     events.sort(key=lambda e: e["block"], reverse=True)
     del events[20:]
