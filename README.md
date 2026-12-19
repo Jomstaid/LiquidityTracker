@@ -52,14 +52,16 @@ schtasks /delete /tn EmyaLiquidityTracker /f   :: uninstall
 Note: it starts on Windows **login**. For true always-on (no login), run it
 on a VPS instead.
 
-## Commands
+## Bot UI
 
-| Command | Action |
-|---------|--------|
-| `/on` | enable alerts |
-| `/off` | disable alerts |
-| `/price` | current price / FDV / pool liquidity |
-| `/status` | tracker status + help |
+Alerts are **always on**. The `/start` or `/menu` dashboard shows everything
+in one message (status + both pool prices) with buttons:
+
+- **🔄 Refresh** — update the dashboard in place
+- **🧪 Test alert** — send a demo liquidity alert
+- **🔍 EMYA on BscScan** — token page
+
+Commands also work: `/price` `/status` `/on` `/off`.
 
 ## Config (`.env`)
 

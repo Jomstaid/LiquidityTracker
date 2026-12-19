@@ -173,23 +173,37 @@ def answer_cb(cb_id):
 
 
 def menu_kb():
-    toggle = "🔴 Alerts: OFF" if notifications_on else "🟢 Alerts: ON"
     return {"inline_keyboard": [
-        [{"text": toggle, "callback_data": "toggle"}],
-        [{"text": "💲 Price", "callback_data": "price"},
-         {"text": "📊 Status", "callback_data": "status"}],
+        [{"text": "🔄 Refresh", "callback_data": "refresh"},
+         {"text": "🧪 Test alert", "callback_data": "test"}],
         [{"text": "🔍 EMYA on BscScan",
           "url": f"https://bscscan.com/token/{TOKEN}"}],
     ]}
 
 
-def menu_text():
-    return (
-        "⚙️ <b>EMYA LIQUIDITY TRACKER</b>\n\n"
-        f"Alerts: {'🟢 ON' if notifications_on else '🔴 OFF'}\n"
-        f"Pools: 2  ·  PancakeSwap V3 + Uniswap V4\n"
-        f"Scanning: every {POLL_INTERVAL}s"
-    )
+def dashboard_text():
+    """Single all-in-one panel: status + both pool prices."""
+    stats = get_pool_stats()
+    up = int(time.time() - start_time)
+    h, m = up // 3600, (up % 3600) // 60
+    parts = [
+        "⚙️ <b>EMYA LIQUIDITY TRACKER</b>\n",
+        f"Alerts: 🟢 ALWAYS ON   ·   Scanning every {POLL_INTERVAL}s",
+        f"Last block: {last_block:,}   ·   Uptime: {h}h {m}m\n",
+    ]
+    for key, label in ((V3_POOL.lower(), "PancakeSwap V3"),
+                       (V4_POOL_ID.lower(), "Uniswap V4")):
+        a = stats.get(key)
+        if a:
+            parts.append(
+                f"<b>{label}</b>\n"
+                f"├ Price: <b>${a['token_price_usd']}</b>\n"
+                f"├ FDV: {fmt_usd(float(a['fdv_usd']))}\n"
+                f"└ TVL: {fmt_usd(float(a['reserve_in_usd']))}"
+            )
+        else:
+            parts.append(f"<b>{label}</b>\n└ stats unavailable")
+    return "\n".join(parts)
 
 
 def status_text():
@@ -228,12 +242,14 @@ def current_tick(price_quote_per_base):
 
 # ------------------------------------------------------------------ alerts
 
-def alert(added, pool_name, pool_key, stats, usd, emya_amt, usdt_amt, tx):
+def alert(added, pool_name, pool_key, stats, usd, emya_amt, usdt_amt, tx, test=False):
     a = stats.get(pool_key, {})
     price = a.get("token_price_usd", "?")
     fdv = float(a.get("fdv_usd") or 0)
     reserve = float(a.get("reserve_in_usd") or 0)
     icon, action = ("🟢", "LIQUIDITY ADDED") if added else ("🔴", "LIQUIDITY REMOVED")
+    if test:
+        action += " · TEST"
     send(
         f"{icon} <b>{action}</b> · {pool_name}\n\n"
         f"<b>≈ {fmt_usd(usd)}</b>\n"
@@ -352,9 +368,12 @@ def poll_updates(offset):
                 continue
             mid = cb["message"]["message_id"]
             data = cb.get("data")
-            if data == "toggle":
-                notifications_on = not notifications_on
-                edit(mid, menu_text(), menu_kb())
+            if data == "refresh":
+                edit(mid, dashboard_text(), menu_kb())
+            elif data == "test":
+                alert(True, "EMYA/USDT (PancakeSwap V3)", V3_POOL.lower(),
+                      get_pool_stats(), 12450.0, 340_000.0, 6230.0,
+                      "0x" + "0" * 64, test=True)
             elif data == "price":
                 cmd_price()
             elif data == "status":
@@ -368,7 +387,7 @@ def poll_updates(offset):
             CHAT_ID = chat
             _save_chat_id(chat)
             print(f"linked chat id {chat}")
-            send(menu_text(), menu_kb())
+            send(dashboard_text(), menu_kb())
             continue
         if chat != str(CHAT_ID):
             continue
@@ -382,8 +401,10 @@ def poll_updates(offset):
             send("🔴 Alerts OFF")
         elif cmd == "/price":
             cmd_price()
-        elif cmd in ("/start", "/menu", "/status"):
-            send(menu_text() if cmd != "/status" else status_text(), menu_kb())
+        elif cmd in ("/start", "/menu"):
+            send(dashboard_text(), menu_kb())
+        elif cmd == "/status":
+            send(status_text(), menu_kb())
     return offset
 
 
@@ -399,7 +420,7 @@ def main():
     if last is None:
         sys.exit("Could not reach any BSC RPC endpoint")
     print(f"tracking EMYA pools from block {last}")
-    send("🚀 <b>EMYA liquidity tracker started</b>\n\n" + menu_text(), menu_kb())
+    send(dashboard_text(), menu_kb())
 
     offset = 0
     while True:
