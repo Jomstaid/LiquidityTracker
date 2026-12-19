@@ -10,6 +10,10 @@ Tracked pools:
   - PancakeSwap V3  EMYA/USDT 1%   (Mint / Burn events on the pool contract)
   - Uniswap V4      EMYA/USDT 87%  (ModifyLiquidity events on the PoolManager)
 
+On first start it walks the chain back to index the pools' liquidity
+history (cached in state.json), so the dashboard shows the real last
+liquidity transaction even before the bot was running.
+
 Price / FDV / pool reserves come from the GeckoTerminal API.
 
 Setup: see README.md. Config is read from .env next to this file.
@@ -17,6 +21,7 @@ Setup: see README.md. Config is read from .env next to this file.
 
 import os
 import sys
+import json
 import time
 import math
 import requests
@@ -38,6 +43,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "8"))
 MIN_ALERT_USD = float(os.environ.get("MIN_ALERT_USD", "0"))
+BSCSCAN_KEY = os.environ.get("BSCSCAN_API_KEY", "")   # optional: instant history index
 
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -63,27 +69,32 @@ RPCS = [
     "https://1rpc.io/bnb",
 ]
 
+MAX_RANGE = 9_999           # publicnode eth_getLogs limit for older ranges
+HISTORY_DEPTH = 6_000_000   # ~50 days of blocks; pools were created 2-23 Nov
+
 notifications_on = True
 last_block = 0
 start_time = time.time()
 
 STATE_FILE = "state.json"
-last_event = None          # last liquidity event seen, persisted to state.json
+events = []                 # liquidity events, newest first: {added, usd, emya, usdt, tx, block, ts, pool, pool_key}
+scanned_head = 0            # highest block already scanned
 
 
 def load_state():
-    global last_event
+    global events, scanned_head
     try:
-        import json
-        last_event = json.load(open(STATE_FILE, encoding="utf-8")).get("last_event")
+        d = json.load(open(STATE_FILE, encoding="utf-8"))
+        events = d.get("events") or []
+        scanned_head = int(d.get("scanned_head") or 0)
     except Exception:
-        last_event = None
+        events, scanned_head = [], 0
 
 
 def save_state():
     try:
-        import json
-        json.dump({"last_event": last_event}, open(STATE_FILE, "w"))
+        json.dump({"events": events[:20], "scanned_head": scanned_head},
+                  open(STATE_FILE, "w", encoding="utf-8"))
     except Exception:
         pass
 
@@ -109,16 +120,65 @@ def block_number():
     return int(r, 16) if r else None
 
 
-def scan_logs(from_block, to_block):
-    """One getLogs call for both pools (V3 Mint/Burn + V4 ModifyLiquidity)."""
-    if to_block - from_block > 50:      # 1rpc caps getLogs at 50 blocks
-        from_block = to_block - 50
-    return rpc("eth_getLogs", [{
+def block_ts(n):
+    r = rpc("eth_getBlockByNumber", [hex(n), False])
+    return int(r["timestamp"], 16) if r else 0
+
+
+def _logs_query(fb, tb):
+    return [{
         "address": [V3_POOL, V4_MANAGER],
         "topics": [[TOPIC_V3_MINT, TOPIC_V3_BURN, TOPIC_V4_MODIFY]],
-        "fromBlock": hex(from_block),
-        "toBlock": hex(to_block),
-    }]) or []
+        "fromBlock": hex(fb),
+        "toBlock": hex(tb),
+    }]
+
+
+def get_logs_raw(from_block, to_block):
+    """One getLogs call covering both pools (V3 Mint/Burn + V4 ModifyLiquidity)."""
+    return rpc("eth_getLogs", _logs_query(from_block, to_block)) or []
+
+
+def get_logs_adaptive(fb, tb):
+    """All matching logs in [fb, tb]; auto-splits windows under RPC limits."""
+    logs, span, pos = [], MAX_RANGE + 1, fb
+    while pos <= tb:
+        end = min(pos + span - 1, tb)
+        res = rpc("eth_getLogs", _logs_query(pos, end))
+        if res is None:                     # all RPCs rejected -> shrink window
+            span = max(1, span // 4)
+            if span < 64:                   # likely pruned history -> skip ahead
+                pos += 4096
+                span = MAX_RANGE + 1
+            continue
+        logs += res
+        pos = end + 1
+    return logs
+
+
+def probe_log_horizon(head):
+    """Oldest block the RPC still serves logs for (binary search, ~24 calls)."""
+    lo, hi = head - HISTORY_DEPTH, head
+
+    def ok(fb):
+        return rpc("eth_getLogs", _logs_query(fb, min(fb + 999, head))) is not None
+
+    if ok(lo):
+        return lo
+    for _ in range(24):
+        mid = (lo + hi) // 2
+        if ok(mid):
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def scan_logs(from_block, to_block):
+    """Live-scan variant: clamp range (1rpc only allows 50 blocks)."""
+    if to_block - from_block > 50:
+        from_block = to_block - 50
+    return get_logs_raw(from_block, to_block)
 
 
 def word(hex_data, i):
@@ -149,11 +209,15 @@ def fmt_num(v):
     return f"{v:,.2f}"
 
 
+def fmt_when(ts):
+    return time.strftime("%d %b %Y · %H:%M", time.localtime(ts)) if ts else "?"
+
+
 # --------------------------------------------------------------- telegram
 
 def send(text, kb=None):
     if not CHAT_ID:
-        return
+        return None
     body = {
         "chat_id": CHAT_ID,
         "text": text,
@@ -163,9 +227,11 @@ def send(text, kb=None):
     if kb:
         body["reply_markup"] = kb
     try:
-        requests.post(f"{TG_API}/sendMessage", json=body, timeout=10)
+        r = requests.post(f"{TG_API}/sendMessage", json=body, timeout=10)
+        return (r.json().get("result") or {}).get("message_id")
     except Exception as e:
         print(f"telegram send failed: {e}")
+        return None
 
 
 def edit(message_id, text, kb=None):
@@ -195,21 +261,21 @@ def answer_cb(cb_id):
 def menu_kb():
     return {"inline_keyboard": [
         [{"text": "🔄 Refresh", "callback_data": "refresh"},
-         {"text": "🧪 Test alert", "callback_data": "test"}],
-        [{"text": "🔍 EMYA on BscScan",
-          "url": f"https://bscscan.com/token/{TOKEN}"}],
+         {"text": "📜 History", "callback_data": "history"}],
+        [{"text": "🧪 Test alert", "callback_data": "test"},
+         {"text": "🔍 BscScan", "url": f"https://bscscan.com/token/{TOKEN}"}],
     ]}
 
 
 def dashboard_text():
-    """Single all-in-one panel: status + both pool prices."""
+    """Single all-in-one panel: status + both pool prices + last liquidity tx."""
     stats = get_pool_stats()
     up = int(time.time() - start_time)
     h, m = up // 3600, (up % 3600) // 60
     parts = [
         "⚙️ <b>EMYA LIQUIDITY TRACKER</b>\n",
-        f"Alerts: 🟢 ALWAYS ON   ·   Scanning every {POLL_INTERVAL}s",
-        f"Last block: {last_block:,}   ·   Uptime: {h}h {m}m\n",
+        f"🟢 Alerts ON   ·   every {POLL_INTERVAL}s   ·   block {last_block:,}",
+        f"Uptime: {h}h {m}m\n",
     ]
     for key, label in ((V3_POOL.lower(), "PancakeSwap V3"),
                        (V4_POOL_ID.lower(), "Uniswap V4")):
@@ -223,20 +289,18 @@ def dashboard_text():
             )
         else:
             parts.append(f"📊 <b>{label}</b>\n└ stats unavailable")
-    if last_event:
-        icon = "🟢" if last_event["added"] else "🔴"
-        act = "ADDED" if last_event["added"] else "REMOVED"
-        if last_event.get("test"):
-            act += " · TEST"
-        when = time.strftime("%d %b %Y · %H:%M", time.localtime(last_event["ts"]))
+    if events:
+        e = events[0]
+        icon = "🟢" if e["added"] else "🔴"
+        act = "ADDED" if e["added"] else "REMOVED"
         parts.append(
             f"🕐 <b>Last liquidity tx</b>\n"
-            f"├ {icon} {act} ≈ {fmt_usd(last_event['usd'])}\n"
-            f"├ {when}\n"
-            f"└ <a href=\"https://bscscan.com/tx/{last_event['tx']}\">view tx</a>"
+            f"├ {icon} {act} ≈ {fmt_usd(e['usd'])} · {e['pool']}\n"
+            f"├ {fmt_when(e['ts'])}\n"
+            f"└ <a href=\"https://bscscan.com/tx/{e['tx']}\">view tx</a>"
         )
     else:
-        parts.append("🕐 <b>Last liquidity tx</b>\n└ none detected yet")
+        parts.append("🕐 <b>Last liquidity tx</b>\n└ none indexed yet")
     return "\n".join(parts)
 
 
@@ -245,11 +309,27 @@ def status_text():
     h, m = up // 3600, (up % 3600) // 60
     return (
         "📊 <b>STATUS</b>\n\n"
-        f"Alerts: {'🟢 ON' if notifications_on else '🔴 OFF'}\n"
+        f"Alerts: 🟢 ON\n"
         f"Last block scanned: {last_block:,}\n"
+        f"Events indexed: {len(events)}\n"
         f"Uptime: {h}h {m}m\n"
         f"Min alert: {fmt_usd(MIN_ALERT_USD)}"
     )
+
+
+def history_text():
+    if not events:
+        return "📜 <b>LIQUIDITY HISTORY</b>\n\nNo events found yet."
+    lines = ["📜 <b>LIQUIDITY HISTORY</b>\n"]
+    for e in events[:10]:
+        icon = "🟢" if e["added"] else "🔴"
+        act = "ADDED" if e["added"] else "REMOVED"
+        lines.append(
+            f"{icon} <b>{act}</b> ≈ {fmt_usd(e['usd'])} · {e['pool']}\n"
+            f"   {fmt_when(e['ts'])} · "
+            f"<a href=\"https://bscscan.com/tx/{e['tx']}\">tx</a>"
+        )
+    return "\n".join(lines)
 
 
 # ------------------------------------------------------- liquidity math (V4)
@@ -274,79 +354,172 @@ def current_tick(price_quote_per_base):
     return math.log(raw) / math.log(1.0001)
 
 
+# ------------------------------------------------------------------ events
+
+def decode_log(log, stats):
+    """Turn a raw log into an event dict, or None if not one of ours."""
+    addr = log["address"].lower()
+    d = log["data"]
+    if addr == V3_POOL.lower():
+        added = log["topics"][0].lower() == TOPIC_V3_MINT
+        usdt_amt = word(d, 1) / 10 ** DEC_USDT          # token0 = USDT
+        emya_amt = word(d, 2) / 10 ** DEC_EMYA          # token1 = EMYA
+        pool_key, name = V3_POOL.lower(), "PancakeSwap V3"
+    elif addr == V4_MANAGER.lower() and \
+            len(log["topics"]) > 1 and log["topics"][1].lower() == V4_POOL_ID.lower():
+        tick_lo, tick_hi, liq_delta = word(d, 0), word(d, 1), word(d, 2)
+        added = liq_delta > 0
+        pool_key, name = V4_POOL_ID.lower(), "Uniswap V4"
+        a = stats.get(pool_key, {})
+        t_now = current_tick(float(a.get("base_token_price_quote_token") or 0))
+        amt0, amt1 = v4_amounts(liq_delta, tick_lo, tick_hi, t_now)
+        usdt_amt = amt0 / 10 ** DEC_USDT                # currency0 = USDT
+        emya_amt = amt1 / 10 ** DEC_EMYA                # currency1 = EMYA
+    else:
+        return None
+    a = stats.get(pool_key, {})
+    emya_usd = float(a.get("token_price_usd") or 0)
+    usdt_usd = float(a.get("quote_token_price_usd") or 1)
+    return {
+        "added": added,
+        "usd": usdt_amt * usdt_usd + emya_amt * emya_usd,
+        "emya": emya_amt, "usdt": usdt_amt,
+        "tx": log["transactionHash"],
+        "block": int(log["blockNumber"], 16),
+        "pool": name, "pool_key": pool_key,
+    }
+
+
+def _push_event(ev):
+    events.insert(0, ev)
+    del events[20:]
+    save_state()
+
+
+def scan_range(fb, tb, stats):
+    """Decode all our events in [fb, tb] (window size handled adaptively)."""
+    out = []
+    for log in get_logs_adaptive(fb, tb):
+        ev = decode_log(log, stats)
+        if ev:
+            out.append(ev)
+    return out
+
+
+def bscscan_logs(address, topic0, topic1=None):
+    """Full history via Etherscan V2 API when BSCSCAN_API_KEY is set."""
+    if not BSCSCAN_KEY:
+        return None
+    url = ("https://api.etherscan.io/v2/api?chainid=56&module=logs&action=getLogs"
+           f"&fromBlock=0&toBlock=latest&address={address}&topic0={topic0}"
+           f"&apikey={BSCSCAN_KEY}")
+    if topic1:
+        url += f"&topic1={topic1}&topic0_1_opr=and"
+    try:
+        r = requests.get(url, timeout=20).json()
+        res = r.get("result")
+        return res if isinstance(res, list) else None
+    except Exception:
+        return None
+
+
+def _ts_logs(logs, stats):
+    for log in logs:
+        ev = decode_log(log, stats)
+        if ev:
+            ev["ts"] = block_ts(ev["block"])
+            events.append(ev)
+
+
+def backfill():
+    """One-time index of the pools' full liquidity history."""
+    global scanned_head
+    head = scanned_head or block_number()
+    stats = get_pool_stats()
+
+    if BSCSCAN_KEY:
+        # fast path: three API calls cover the whole history
+        for t0 in (TOPIC_V3_MINT, TOPIC_V3_BURN):
+            _ts_logs(bscscan_logs(V3_POOL, t0) or [], stats)
+        _ts_logs(bscscan_logs(V4_MANAGER, TOPIC_V4_MODIFY, V4_POOL_ID) or [], stats)
+    else:
+        # only index what the RPC actually serves; deeper history needs a key
+        floor = probe_log_horizon(head)
+        if floor > head - HISTORY_DEPTH:
+            print(f"RPC serves logs back to block {floor} "
+                  f"(~{(head - floor) // 1000}k blocks); deeper history "
+                  f"needs BSCSCAN_API_KEY")
+        hi = head
+        while hi > floor and len(events) < 15:
+            fb = max(floor, hi - 500_000)
+            _ts_logs(get_logs_adaptive(fb, hi), stats)
+            pct = 100 * (head - fb) / max(1, head - floor)
+            print(f"indexing history... {pct:.0f}% ({len(events)} events)")
+            hi = fb - 1
+
+    events.sort(key=lambda e: e["block"], reverse=True)
+    del events[20:]
+    scanned_head = head
+    save_state()
+    print(f"history indexed: {len(events)} events")
+
+
+def fill_gap(to_block):
+    """Catch events missed while the bot was offline."""
+    global scanned_head
+    if scanned_head >= to_block:
+        return
+    stats = get_pool_stats()
+    for ev in scan_range(scanned_head + 1, to_block, stats):
+        ev["ts"] = block_ts(ev["block"])
+        _push_event(ev)
+        if ev["usd"] >= MIN_ALERT_USD:
+            alert(ev, stats)
+    scanned_head = to_block
+    save_state()
+
+
 # ------------------------------------------------------------------ alerts
 
-def alert(added, pool_name, pool_key, stats, usd, emya_amt, usdt_amt, tx, test=False):
-    a = stats.get(pool_key, {})
+def alert(ev, stats, test=False):
+    a = stats.get(ev["pool_key"], {})
     price = a.get("token_price_usd", "?")
     fdv = float(a.get("fdv_usd") or 0)
     reserve = float(a.get("reserve_in_usd") or 0)
-    icon, action = ("🟢", "LIQUIDITY ADDED") if added else ("🔴", "LIQUIDITY REMOVED")
+    icon, action = ("🟢", "LIQUIDITY ADDED") if ev["added"] else ("🔴", "LIQUIDITY REMOVED")
     if test:
         action += " · TEST"
     send(
-        f"{icon} <b>{action}</b> · {pool_name}\n\n"
-        f"<b>≈ {fmt_usd(usd)}</b>\n"
-        f"├ {fmt_num(emya_amt)} EMYA\n"
-        f"└ {fmt_num(usdt_amt)} USDT\n\n"
+        f"{icon} <b>{action}</b> · {ev['pool']}\n\n"
+        f"<b>≈ {fmt_usd(ev['usd'])}</b>\n"
+        f"├ {fmt_num(ev['emya'])} EMYA\n"
+        f"└ {fmt_num(ev['usdt'])} USDT\n\n"
         f"Price: <b>${price}</b>\n"
         f"FDV: {fmt_usd(fdv)}  ·  Pool TVL: {fmt_usd(reserve)}\n\n"
-        f"<a href=\"https://bscscan.com/tx/{tx}\">View transaction</a>",
+        f"<a href=\"https://bscscan.com/tx/{ev['tx']}\">View transaction</a>",
         kb={"inline_keyboard": [[
-            {"text": "🔍 View on BscScan", "url": f"https://bscscan.com/tx/{tx}"},
+            {"text": "🔍 View on BscScan", "url": f"https://bscscan.com/tx/{ev['tx']}"},
         ]]},
     )
 
 
-def scan(from_block, to_block):
+def scan(fb, tb):
+    """Live scan of new blocks; records + alerts on new events."""
     global last_block
     stats = None  # lazy: only hit GeckoTerminal when an event fires
-
-    for log in scan_logs(from_block, to_block):
-        addr = log["address"].lower()
-        d = log["data"]
-        tx = log["transactionHash"]
-
-        if addr == V3_POOL.lower():
-            if stats is None:
-                stats = get_pool_stats()
-            added = log["topics"][0].lower() == TOPIC_V3_MINT
-            usdt_amt = word(d, 1) / 10 ** DEC_USDT      # token0 = USDT
-            emya_amt = word(d, 2) / 10 ** DEC_EMYA      # token1 = EMYA
-            a = stats.get(V3_POOL.lower(), {})
-            emya_usd = float(a.get("token_price_usd") or 0)
-            usdt_usd = float(a.get("quote_token_price_usd") or 1)
-            usd = usdt_amt * usdt_usd + emya_amt * emya_usd
-            name, key = "EMYA/USDT (PancakeSwap V3)", V3_POOL.lower()
-
-        elif addr == V4_MANAGER.lower() and \
-                log["topics"][1].lower() == V4_POOL_ID.lower():
-            if stats is None:
-                stats = get_pool_stats()
-            tick_lo, tick_hi, liq_delta = word(d, 0), word(d, 1), word(d, 2)
-            added = liq_delta > 0
-            a = stats.get(V4_POOL_ID.lower(), {})
-            emya_usd = float(a.get("token_price_usd") or 0)
-            usdt_usd = float(a.get("quote_token_price_usd") or 1)
-            t_now = current_tick(float(a.get("base_token_price_quote_token") or 0))
-            amt0, amt1 = v4_amounts(liq_delta, tick_lo, tick_hi, t_now)
-            usdt_amt = amt0 / 10 ** DEC_USDT            # currency0 = USDT
-            emya_amt = amt1 / 10 ** DEC_EMYA            # currency1 = EMYA
-            usd = usdt_amt * usdt_usd + emya_amt * emya_usd
-            name, key = "EMYA/USDT (Uniswap V4)", V4_POOL_ID.lower()
-
-        else:
+    for log in scan_logs(fb, tb):
+        if stats is None:
+            stats = get_pool_stats()
+        ev = decode_log(log, stats)
+        if not ev:
             continue
-
-        global last_event
-        last_event = {"added": added, "usd": usd, "tx": tx,
-                      "ts": int(time.time()), "pool": name}
-        save_state()
-        print(f"{'ADD' if added else 'REMOVE'} {name}: {fmt_usd(usd)} tx={tx}")
-        if notifications_on and usd >= MIN_ALERT_USD:
-            alert(added, name, key, stats, usd, emya_amt, usdt_amt, tx)
-
-    last_block = to_block
+        ev["ts"] = int(time.time())
+        _push_event(ev)
+        print(f"{'ADD' if ev['added'] else 'REMOVE'} {ev['pool']}: "
+              f"{fmt_usd(ev['usd'])} tx={ev['tx']}")
+        if ev["usd"] >= MIN_ALERT_USD:
+            alert(ev, stats)
+    last_block = tb
 
 
 # --------------------------------------------------------------- commands & buttons
@@ -408,17 +581,14 @@ def poll_updates(offset):
             data = cb.get("data")
             if data == "refresh":
                 edit(mid, dashboard_text(), menu_kb())
+            elif data == "history":
+                send(history_text(), menu_kb())
             elif data == "test":
-                global last_event
-                last_event = {"added": True, "usd": 12450.0,
-                              "tx": "0x" + "0" * 64, "ts": int(time.time()),
-                              "pool": "EMYA/USDT (PancakeSwap V3)", "test": True}
-                save_state()
-                alert(True, "EMYA/USDT (PancakeSwap V3)", V3_POOL.lower(),
-                      get_pool_stats(), 12450.0, 340_000.0, 6230.0,
-                      last_event["tx"], test=True)
-            elif data == "price":
-                cmd_price()
+                alert({"added": True, "usd": 12450.0, "emya": 340_000.0,
+                       "usdt": 6230.0, "tx": "0x" + "0" * 64,
+                       "pool": "EMYA/USDT (PancakeSwap V3)",
+                       "pool_key": V3_POOL.lower()},
+                      get_pool_stats(), test=True)
             elif data == "status":
                 send(status_text(), menu_kb())
             continue
@@ -444,6 +614,8 @@ def poll_updates(offset):
             send("🔴 Alerts OFF")
         elif cmd == "/price":
             cmd_price()
+        elif cmd == "/history":
+            send(history_text(), menu_kb())
         elif cmd in ("/start", "/menu"):
             send(dashboard_text(), menu_kb())
         elif cmd == "/status":
@@ -454,6 +626,7 @@ def poll_updates(offset):
 # --------------------------------------------------------------------- main
 
 def main():
+    global last_block, scanned_head
     if not BOT_TOKEN:
         sys.exit("Set BOT_TOKEN in .env (see .env.example)")
     if not CHAT_ID:
@@ -463,6 +636,16 @@ def main():
     last = block_number()
     if last is None:
         sys.exit("Could not reach any BSC RPC endpoint")
+
+    if scanned_head == 0:
+        mid = send("⏳ Indexing liquidity history — first run takes a few minutes...")
+        print("indexing liquidity history...")
+        backfill()
+    elif scanned_head < last:
+        print(f"filling gap {scanned_head + 1}..{last}")
+        fill_gap(last)
+
+    last_block = last
     print(f"tracking EMYA pools from block {last}")
     send(dashboard_text(), menu_kb())
 
@@ -473,6 +656,7 @@ def main():
         if latest and latest > last:
             scan(last + 1, latest)
             last = latest
+            scanned_head = latest
 
 
 if __name__ == "__main__":

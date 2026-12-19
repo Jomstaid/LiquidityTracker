@@ -58,7 +58,8 @@ Alerts are **always on**. The `/start` or `/menu` dashboard shows everything
 in one message (status + both pool prices) with buttons:
 
 - **🔄 Refresh** — update the dashboard in place
-- **🧪 Test alert** — send a demo liquidity alert
+- **📜 History** — last 10 liquidity add/remove events with dates + tx links
+- **🧪 Test alert** — send a demo liquidity alert (not saved to history)
 - **🔍 EMYA on BscScan** — token page
 
 Commands also work: `/price` `/status` `/on` `/off`.
@@ -69,8 +70,9 @@ Commands also work: `/price` `/status` `/on` `/off`.
 |-----|---------|-------------|
 | `BOT_TOKEN` | — | required, from @BotFather |
 | `CHAT_ID` | auto | your chat id (auto-linked on first `/start`) |
-| `POLL_INTERVAL` | `12` | seconds between block scans |
+| `POLL_INTERVAL` | `8` | seconds between block scans |
 | `MIN_ALERT_USD` | `0` | ignore events smaller than this USD value |
+| `BSCSCAN_API_KEY` | — | optional free key from etherscan.io → full liquidity history (without it only ~2h of history is visible) |
 
 ## How it works
 
