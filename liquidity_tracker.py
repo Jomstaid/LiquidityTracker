@@ -58,13 +58,19 @@ DEC_EMYA, DEC_USDT = 18, 18
 V3_POOL = "0x3c38f5ca45b34620cee7bcdf0fd457ff51240f6b"       # PancakeSwap V3
 V4_POOL_ID = "0x112836cabf9f6a6121aeaf3e4a08536ee8c542bd4f346924dc5521f6126f1a3c"
 V4_MANAGER = "0x28e2Ea090877bF75740558f6BFB36A5ffeE9e9dF"    # Uniswap V4 PoolManager
+PCS_V2_FACTORY = "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73"  # PancakeSwap V2
+PCS_V3_FACTORY = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"  # PancakeSwap V3
+EMYA_PAD = "0x000000000000000000000000" + TOKEN[2:].lower()
 
 # event topic hashes (keccak256 of the event signature)
 TOPIC_V3_MINT = "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde"
 TOPIC_V3_BURN = "0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c"
 TOPIC_V4_MODIFY = "0xf208f4912782fd25c7f114ca3723a2d5dd6f3bcc3ac8db5af63baa85f711d5ec"
+TOPIC_PAIR_CREATED = "0x0d3648bd0f6ba80134a33ba9275ac585d9d315f0ad8355cddefde31afa28d0e9"
+TOPIC_POOL_CREATED = "0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118"
 
 GT_POOLS_URL = f"https://api.geckoterminal.com/api/v2/networks/bsc/tokens/{TOKEN}/pools"
+SQD_STREAM = "https://portal.sqd.dev/datasets/binance-mainnet/stream"
 
 RPCS = [
     "https://bsc-rpc.publicnode.com",
@@ -298,7 +304,8 @@ def dashboard_text():
             f"└ <a href=\"https://bscscan.com/tx/{e['tx']}\">view tx</a>"
         )
     else:
-        parts.append("🕐 <b>Last liquidity tx</b>\n└ none indexed yet")
+        tail = "none found in full history" if index_done else "indexing..."
+        parts.append(f"🕐 <b>Last liquidity tx</b>\n└ {tail}")
     return "\n".join(parts)
 
 
@@ -396,6 +403,37 @@ def _push_event(ev):
     save_state()
 
 
+def sqd_logs(log_filters, to_block):
+    """Query the free SQD archive: full history in one request.
+    Returns [(block_number, block_ts, log_dict)] or None if overloaded."""
+    body = {
+        "type": "evm", "fromBlock": 0, "toBlock": to_block,
+        "logs": log_filters,
+        "fields": {
+            "log": {"logIndex": True, "transactionHash": True, "address": True,
+                    "data": True, "topics": True},
+            "block": {"number": True, "timestamp": True},
+        },
+    }
+    for attempt in range(6):
+        try:
+            r = requests.post(SQD_STREAM, json=body, timeout=90)
+            if r.status_code == 200 and '"error"' not in r.text[:400]:
+                out = []
+                for line in r.text.strip().splitlines():
+                    b = json.loads(line)
+                    hdr = b.get("header", {})
+                    for lg in b.get("logs", []):
+                        lg["blockNumber"] = hex(hdr.get("number", 0))
+                        out.append((hdr.get("number", 0),
+                                    hdr.get("timestamp", 0), lg))
+                return out
+        except Exception:
+            pass
+        time.sleep(10 * (attempt + 1))
+    return None
+
+
 def scan_range(fb, tb, stats):
     """Decode all our events in [fb, tb] (window size handled adaptively)."""
     out = []
@@ -465,23 +503,39 @@ def backfill():
         _ts_logs(bscscan_logs(V4_MANAGER, TOPIC_V4_MODIFY, V4_POOL_ID) or [], stats)
         index_done = True
     else:
-        lo = head - HISTORY_DEPTH
-        hi = index_floor or head            # resume where we left off
-        while hi > lo and len(events) < 15:
-            fb = max(lo, hi - 200_000)
-            wins = [(a, min(a + 998, hi)) for a in range(fb, hi + 1, 999)]
-            wins.reverse()                       # newest first
-            with ThreadPoolExecutor(3) as ex:
-                for wlogs in ex.map(lambda w: _scan_window(*w), wins):
-                    _ts_logs(wlogs, stats)
-            events.sort(key=lambda e: e["block"], reverse=True)
-            del events[20:]
-            index_floor = fb - 1
-            save_state()
-            pct = 100 * (head - fb) / (head - lo)
-            print(f"indexing history... {pct:.0f}% ({len(events)} events)")
-            hi = fb - 1
-        index_done = True
+        # instant path: SQD public archive, full history in one query
+        logs = sqd_logs([
+            {"address": [V3_POOL],
+             "topic0": [TOPIC_V3_MINT, TOPIC_V3_BURN]},
+            {"address": [V4_MANAGER],
+             "topic0": [TOPIC_V4_MODIFY], "topic1": [V4_POOL_ID]},
+        ], head)
+        if logs is not None:
+            for _, ts, lg in logs:
+                ev = decode_log(lg, stats)
+                if ev:
+                    ev["ts"] = ts
+                    _push_event(ev)
+            index_done = True
+        else:
+            # slow fallback: RPC walk, resumable via index_floor
+            lo = head - HISTORY_DEPTH
+            hi = index_floor or head
+            while hi > lo and len(events) < 15:
+                fb = max(lo, hi - 200_000)
+                wins = [(a, min(a + 998, hi)) for a in range(fb, hi + 1, 999)]
+                wins.reverse()
+                with ThreadPoolExecutor(3) as ex:
+                    for wlogs in ex.map(lambda w: _scan_window(*w), wins):
+                        _ts_logs(wlogs, stats)
+                events.sort(key=lambda e: e["block"], reverse=True)
+                del events[20:]
+                index_floor = fb - 1
+                save_state()
+                pct = 100 * (head - fb) / (head - lo)
+                print(f"indexing history... {pct:.0f}% ({len(events)} events)")
+                hi = fb - 1
+            index_done = True
 
     events.sort(key=lambda e: e["block"], reverse=True)
     del events[20:]
@@ -529,10 +583,48 @@ def alert(ev, stats, test=False):
     )
 
 
+def factory_logs(fb, tb):
+    """PairCreated/PoolCreated events on the PancakeSwap factories with EMYA
+    as token0 or token1 -> a new (real) pool being deployed."""
+    out = []
+    for q in (
+        {"address": PCS_V2_FACTORY, "topics": [TOPIC_PAIR_CREATED, EMYA_PAD],
+         "fromBlock": hex(fb), "toBlock": hex(tb)},
+        {"address": PCS_V2_FACTORY, "topics": [TOPIC_PAIR_CREATED, None, EMYA_PAD],
+         "fromBlock": hex(fb), "toBlock": hex(tb)},
+        {"address": PCS_V3_FACTORY, "topics": [TOPIC_POOL_CREATED, EMYA_PAD],
+         "fromBlock": hex(fb), "toBlock": hex(tb)},
+        {"address": PCS_V3_FACTORY, "topics": [TOPIC_POOL_CREATED, None, EMYA_PAD],
+         "fromBlock": hex(fb), "toBlock": hex(tb)},
+    ):
+        r = rpc("eth_getLogs", [q])
+        if r:
+            out += r
+    return out
+
+
 def scan(fb, tb):
     """Live scan of new blocks; records + alerts on new events."""
     global last_block
     stats = None  # lazy: only hit GeckoTerminal when an event fires
+
+    for log in factory_logs(fb, tb):
+        is_v3 = log["address"].lower() == PCS_V3_FACTORY.lower()
+        dex = "PancakeSwap V3" if is_v3 else "PancakeSwap V2"
+        d = log["data"][2:]
+        pair = "0x" + (d[88:128] if is_v3 else d[24:64])
+        print(f"NEW POOL {dex} {pair} tx={log['transactionHash']}")
+        send(
+            f"🆕 <b>NEW EMYA POOL CREATED</b>\n\n"
+            f"{dex} pair: <code>{pair}</code>\n\n"
+            f"Watch for liquidity being added.\n"
+            f"<a href=\"https://bscscan.com/tx/{log['transactionHash']}\">View transaction</a>",
+            kb={"inline_keyboard": [[
+                {"text": "🔍 View on BscScan",
+                 "url": f"https://bscscan.com/tx/{log['transactionHash']}"},
+            ]]},
+        )
+
     for log in scan_logs(fb, tb):
         if stats is None:
             stats = get_pool_stats()
