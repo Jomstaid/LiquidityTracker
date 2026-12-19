@@ -72,7 +72,7 @@ Commands also work: `/price` `/status` `/on` `/off`.
 | `CHAT_ID` | auto | your chat id (auto-linked on first `/start`) |
 | `POLL_INTERVAL` | `8` | seconds between block scans |
 | `MIN_ALERT_USD` | `0` | ignore events smaller than this USD value |
-| `BSCSCAN_API_KEY` | — | optional free key from etherscan.io → full liquidity history (without it only ~2h of history is visible) |
+| `BSCSCAN_API_KEY` | — | optional: speeds up first-run history indexing (free keyless RPC walk takes ~30 min in background) |
 
 ## How it works
 

@@ -24,6 +24,8 @@ import sys
 import json
 import time
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import requests
 
 # ------------------------------------------------------------------ config
@@ -67,6 +69,14 @@ GT_POOLS_URL = f"https://api.geckoterminal.com/api/v2/networks/bsc/tokens/{TOKEN
 RPCS = [
     "https://bsc-rpc.publicnode.com",
     "https://1rpc.io/bnb",
+    "https://56.rpc.thirdweb.com",
+]
+
+# archive-capable endpoints for deep history (thirdweb serves old logs)
+ARCHIVE_RPCS = [
+    "https://56.rpc.thirdweb.com",
+    "https://bsc-rpc.publicnode.com",
+    "https://1rpc.io/bnb",
 ]
 
 MAX_RANGE = 9_999           # publicnode eth_getLogs limit for older ranges
@@ -100,9 +110,9 @@ def save_state():
 
 # ------------------------------------------------------------------ helpers
 
-def rpc(method, params):
+def rpc(method, params, urls=None):
     """Call a JSON-RPC method, falling back across public BSC endpoints."""
-    for url in RPCS:
+    for url in (urls or RPCS):
         try:
             r = requests.post(url, json={
                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
@@ -140,38 +150,21 @@ def get_logs_raw(from_block, to_block):
 
 
 def get_logs_adaptive(fb, tb):
-    """All matching logs in [fb, tb]; auto-splits windows under RPC limits."""
-    logs, span, pos = [], MAX_RANGE + 1, fb
+    """All matching logs in [fb, tb] via archive RPC; splits to fit limits."""
+    logs, span, pos = [], 999, fb   # thirdweb caps log scans at ~1000 blocks
     while pos <= tb:
         end = min(pos + span - 1, tb)
-        res = rpc("eth_getLogs", _logs_query(pos, end))
+        res = rpc("eth_getLogs", _logs_query(pos, end), urls=ARCHIVE_RPCS)
         if res is None:                     # all RPCs rejected -> shrink window
-            span = max(1, span // 4)
-            if span < 64:                   # likely pruned history -> skip ahead
-                pos += 4096
-                span = MAX_RANGE + 1
+            span = max(1, span // 2)
+            if span < 8:
+                print(f"getLogs failed around block {pos}, skipping")
+                pos += 64
+                span = 999
             continue
         logs += res
         pos = end + 1
     return logs
-
-
-def probe_log_horizon(head):
-    """Oldest block the RPC still serves logs for (binary search, ~24 calls)."""
-    lo, hi = head - HISTORY_DEPTH, head
-
-    def ok(fb):
-        return rpc("eth_getLogs", _logs_query(fb, min(fb + 999, head))) is not None
-
-    if ok(lo):
-        return lo
-    for _ in range(24):
-        mid = (lo + hi) // 2
-        if ok(mid):
-            hi = mid
-        else:
-            lo = mid
-    return hi
 
 
 def scan_logs(from_block, to_block):
@@ -406,6 +399,25 @@ def scan_range(fb, tb, stats):
     return out
 
 
+def _scan_window(fb, tb):
+    """Two targeted queries per window: V3 pool Mint/Burn + V4 poolId Modify."""
+    logs = []
+    queries = [
+        {"address": V3_POOL, "topics": [[TOPIC_V3_MINT, TOPIC_V3_BURN]],
+         "fromBlock": hex(fb), "toBlock": hex(tb)},
+        {"address": V4_MANAGER, "topics": [TOPIC_V4_MODIFY, V4_POOL_ID],
+         "fromBlock": hex(fb), "toBlock": hex(tb)},
+    ]
+    for q in queries:
+        for attempt in range(3):                # retries for rate limits
+            r = rpc("eth_getLogs", [q], urls=ARCHIVE_RPCS)
+            if r is not None:
+                logs += r
+                break
+            time.sleep(0.6 * (attempt + 1))
+    return logs
+
+
 def bscscan_logs(address, topic0, topic1=None):
     """Full history via Etherscan V2 API when BSCSCAN_API_KEY is set."""
     if not BSCSCAN_KEY:
@@ -424,11 +436,13 @@ def bscscan_logs(address, topic0, topic1=None):
 
 
 def _ts_logs(logs, stats):
+    seen = {e["tx"] for e in events}
     for log in logs:
         ev = decode_log(log, stats)
-        if ev:
+        if ev and ev["tx"] not in seen:
             ev["ts"] = block_ts(ev["block"])
             events.append(ev)
+            seen.add(ev["tx"])
 
 
 def backfill():
@@ -443,17 +457,18 @@ def backfill():
             _ts_logs(bscscan_logs(V3_POOL, t0) or [], stats)
         _ts_logs(bscscan_logs(V4_MANAGER, TOPIC_V4_MODIFY, V4_POOL_ID) or [], stats)
     else:
-        # only index what the RPC actually serves; deeper history needs a key
-        floor = probe_log_horizon(head)
-        if floor > head - HISTORY_DEPTH:
-            print(f"RPC serves logs back to block {floor} "
-                  f"(~{(head - floor) // 1000}k blocks); deeper history "
-                  f"needs BSCSCAN_API_KEY")
-        hi = head
-        while hi > floor and len(events) < 15:
-            fb = max(floor, hi - 500_000)
-            _ts_logs(get_logs_adaptive(fb, hi), stats)
-            pct = 100 * (head - fb) / max(1, head - floor)
+        # walk backwards in 500k-block sweeps; 999-block windows in parallel
+        hi, lo = head, head - HISTORY_DEPTH
+        while hi > lo and len(events) < 15:
+            fb = max(lo, hi - 500_000)
+            wins = [(a, min(a + 998, hi)) for a in range(fb, hi + 1, 999)]
+            wins.reverse()                       # newest first
+            with ThreadPoolExecutor(4) as ex:
+                for wlogs in ex.map(lambda w: _scan_window(*w), wins):
+                    _ts_logs(wlogs, stats)
+            events.sort(key=lambda e: e["block"], reverse=True)
+            del events[20:]
+            pct = 100 * (head - fb) / (head - lo)
             print(f"indexing history... {pct:.0f}% ({len(events)} events)")
             hi = fb - 1
 
@@ -638,9 +653,10 @@ def main():
         sys.exit("Could not reach any BSC RPC endpoint")
 
     if scanned_head == 0:
-        mid = send("⏳ Indexing liquidity history — first run takes a few minutes...")
-        print("indexing liquidity history...")
-        backfill()
+        send("⏳ Indexing liquidity history in background — "
+             "first run can take ~30 min (free archive RPC).")
+        print("indexing liquidity history in background...")
+        threading.Thread(target=backfill, daemon=True).start()
     elif scanned_head < last:
         print(f"filling gap {scanned_head + 1}..{last}")
         fill_gap(last)
