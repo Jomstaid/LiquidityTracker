@@ -80,7 +80,7 @@ ARCHIVE_RPCS = [
 ]
 
 MAX_RANGE = 9_999           # publicnode eth_getLogs limit for older ranges
-HISTORY_DEPTH = 6_000_000   # ~50 days of blocks; pools were created 2-23 Nov
+HISTORY_DEPTH = 12_000_000  # ~104 days; V3 pool creation is ~8.9M blocks back
 
 notifications_on = True
 last_block = 0
