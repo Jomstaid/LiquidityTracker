@@ -296,7 +296,7 @@ def dashboard_text():
     if events:
         e = events[0]
         icon = "🟢" if e["added"] else "🔴"
-        act = "ADDED" if e["added"] else "REMOVED"
+        act = "+ ADDED" if e["added"] else "- REMOVED"
         parts.append(
             f"🕐 <b>Last liquidity tx</b>\n"
             f"├ {icon} {act} ≈ {fmt_usd(e['usd'])} · {e['pool']}\n"
@@ -328,7 +328,7 @@ def history_text():
     lines = ["📜 <b>LIQUIDITY HISTORY</b>\n"]
     for e in events[:10]:
         icon = "🟢" if e["added"] else "🔴"
-        act = "ADDED" if e["added"] else "REMOVED"
+        act = "+ ADD" if e["added"] else "- REMOVE"
         lines.append(
             f"{icon} <b>{act}</b> ≈ {fmt_usd(e['usd'])} · {e['pool']}\n"
             f"   {fmt_when(e['ts'])} · "
@@ -516,26 +516,24 @@ def backfill():
                 if ev:
                     ev["ts"] = ts
                     _push_event(ev)
-            index_done = True
-        else:
-            # slow fallback: RPC walk, resumable via index_floor
-            lo = head - HISTORY_DEPTH
-            hi = index_floor or head
-            while hi > lo and len(events) < 15:
-                fb = max(lo, hi - 200_000)
-                wins = [(a, min(a + 998, hi)) for a in range(fb, hi + 1, 999)]
-                wins.reverse()
-                with ThreadPoolExecutor(3) as ex:
-                    for wlogs in ex.map(lambda w: _scan_window(*w), wins):
-                        _ts_logs(wlogs, stats)
-                events.sort(key=lambda e: e["block"], reverse=True)
-                del events[20:]
-                index_floor = fb - 1
-                save_state()
-                pct = 100 * (head - fb) / (head - lo)
-                print(f"indexing history... {pct:.0f}% ({len(events)} events)")
-                hi = fb - 1
-            index_done = True
+        # thorough verification walk (SQD coverage has gaps), resumable
+        lo = head - HISTORY_DEPTH
+        hi = index_floor or head
+        while hi > lo:
+            fb = max(lo, hi - 200_000)
+            wins = [(a, min(a + 998, hi)) for a in range(fb, hi + 1, 999)]
+            wins.reverse()
+            with ThreadPoolExecutor(3) as ex:
+                for wlogs in ex.map(lambda w: _scan_window(*w), wins):
+                    _ts_logs(wlogs, stats)
+            events.sort(key=lambda e: e["block"], reverse=True)
+            del events[20:]
+            index_floor = fb - 1
+            save_state()
+            pct = 100 * (head - fb) / (head - lo)
+            print(f"indexing history... {pct:.0f}% ({len(events)} events)")
+            hi = fb - 1
+        index_done = True
 
     events.sort(key=lambda e: e["block"], reverse=True)
     del events[20:]
@@ -566,12 +564,13 @@ def alert(ev, stats, test=False):
     price = a.get("token_price_usd", "?")
     fdv = float(a.get("fdv_usd") or 0)
     reserve = float(a.get("reserve_in_usd") or 0)
-    icon, action = ("🟢", "LIQUIDITY ADDED") if ev["added"] else ("🔴", "LIQUIDITY REMOVED")
+    icon, action, sign = ("🟢", "LIQUIDITY ADDED", "+") if ev["added"] \
+        else ("🔴", "LIQUIDITY REMOVED", "-")
     if test:
         action += " · TEST"
     send(
         f"{icon} <b>{action}</b> · {ev['pool']}\n\n"
-        f"<b>≈ {fmt_usd(ev['usd'])}</b>\n"
+        f"<b>{sign}≈ {fmt_usd(ev['usd'])}</b>\n"
         f"├ {fmt_num(ev['emya'])} EMYA\n"
         f"└ {fmt_num(ev['usdt'])} USDT\n\n"
         f"Price: <b>${price}</b>\n"
