@@ -88,22 +88,27 @@ start_time = time.time()
 
 STATE_FILE = "state.json"
 events = []                 # liquidity events, newest first: {added, usd, emya, usdt, tx, block, ts, pool, pool_key}
-scanned_head = 0            # highest block already scanned
+scanned_head = 0            # highest block scanned for live events
+index_floor = 0             # deepest block reached by the history indexer
+index_done = False          # True once the whole history range was walked
 
 
 def load_state():
-    global events, scanned_head
+    global events, scanned_head, index_floor, index_done
     try:
         d = json.load(open(STATE_FILE, encoding="utf-8"))
         events = d.get("events") or []
         scanned_head = int(d.get("scanned_head") or 0)
+        index_floor = int(d.get("index_floor") or 0)
+        index_done = bool(d.get("index_done"))
     except Exception:
-        events, scanned_head = [], 0
+        events, scanned_head, index_floor, index_done = [], 0, 0, False
 
 
 def save_state():
     try:
-        json.dump({"events": events[:20], "scanned_head": scanned_head},
+        json.dump({"events": events[:20], "scanned_head": scanned_head,
+                   "index_floor": index_floor, "index_done": index_done},
                   open(STATE_FILE, "w", encoding="utf-8"))
     except Exception:
         pass
@@ -384,6 +389,8 @@ def decode_log(log, stats):
 
 
 def _push_event(ev):
+    if ev["tx"] in {e["tx"] for e in events}:
+        return
     events.insert(0, ev)
     del events[20:]
     save_state()
@@ -446,9 +453,9 @@ def _ts_logs(logs, stats):
 
 
 def backfill():
-    """One-time index of the pools' full liquidity history."""
-    global scanned_head
-    head = scanned_head or block_number()
+    """Walk the pools' history; resumable via index_floor in state.json."""
+    global scanned_head, index_floor, index_done
+    head = block_number()
     stats = get_pool_stats()
 
     if BSCSCAN_KEY:
@@ -456,21 +463,25 @@ def backfill():
         for t0 in (TOPIC_V3_MINT, TOPIC_V3_BURN):
             _ts_logs(bscscan_logs(V3_POOL, t0) or [], stats)
         _ts_logs(bscscan_logs(V4_MANAGER, TOPIC_V4_MODIFY, V4_POOL_ID) or [], stats)
+        index_done = True
     else:
-        # walk backwards in 500k-block sweeps; 999-block windows in parallel
-        hi, lo = head, head - HISTORY_DEPTH
+        lo = head - HISTORY_DEPTH
+        hi = index_floor or head            # resume where we left off
         while hi > lo and len(events) < 15:
-            fb = max(lo, hi - 500_000)
+            fb = max(lo, hi - 200_000)
             wins = [(a, min(a + 998, hi)) for a in range(fb, hi + 1, 999)]
             wins.reverse()                       # newest first
-            with ThreadPoolExecutor(4) as ex:
+            with ThreadPoolExecutor(3) as ex:
                 for wlogs in ex.map(lambda w: _scan_window(*w), wins):
                     _ts_logs(wlogs, stats)
             events.sort(key=lambda e: e["block"], reverse=True)
             del events[20:]
+            index_floor = fb - 1
+            save_state()
             pct = 100 * (head - fb) / (head - lo)
             print(f"indexing history... {pct:.0f}% ({len(events)} events)")
             hi = fb - 1
+        index_done = True
 
     events.sort(key=lambda e: e["block"], reverse=True)
     del events[20:]
@@ -652,12 +663,13 @@ def main():
     if last is None:
         sys.exit("Could not reach any BSC RPC endpoint")
 
-    if scanned_head == 0:
-        send("⏳ Indexing liquidity history in background — "
-             "first run can take ~30 min (free archive RPC).")
+    if not index_done:
+        scanned_head = last              # blocks above this are live-scanned
+        send("⏳ Indexing liquidity history in background (free archive RPC, "
+             "may take a while — progress in tracker.log).")
         print("indexing liquidity history in background...")
         threading.Thread(target=backfill, daemon=True).start()
-    elif scanned_head < last:
+    if scanned_head and scanned_head < last:
         print(f"filling gap {scanned_head + 1}..{last}")
         fill_gap(last)
 
