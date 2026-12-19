@@ -36,7 +36,7 @@ _load_env()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "12"))
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "8"))
 MIN_ALERT_USD = float(os.environ.get("MIN_ALERT_USD", "0"))
 
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
@@ -63,6 +63,10 @@ RPCS = [
     "https://1rpc.io/bnb",
 ]
 
+notifications_on = True
+last_block = 0
+start_time = time.time()
+
 # ------------------------------------------------------------------ helpers
 
 def rpc(method, params):
@@ -71,7 +75,7 @@ def rpc(method, params):
         try:
             r = requests.post(url, json={
                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
-            }, timeout=15)
+            }, timeout=10)
             out = r.json()
             if "result" in out:
                 return out["result"]
@@ -85,13 +89,13 @@ def block_number():
     return int(r, 16) if r else None
 
 
-def get_logs(address, topics, from_block, to_block):
-    # keep catch-up ranges sane (1rpc caps getLogs at 50 blocks)
-    if to_block - from_block > 50:
+def scan_logs(from_block, to_block):
+    """One getLogs call for both pools (V3 Mint/Burn + V4 ModifyLiquidity)."""
+    if to_block - from_block > 50:      # 1rpc caps getLogs at 50 blocks
         from_block = to_block - 50
     return rpc("eth_getLogs", [{
-        "address": address,
-        "topics": topics,
+        "address": [V3_POOL, V4_MANAGER],
+        "topics": [[TOPIC_V3_MINT, TOPIC_V3_BURN, TOPIC_V4_MODIFY]],
         "fromBlock": hex(from_block),
         "toBlock": hex(to_block),
     }]) or []
@@ -106,7 +110,7 @@ def word(hex_data, i):
 def get_pool_stats():
     """GeckoTerminal: {pool_address_lower: attributes} for the token's pools."""
     try:
-        r = requests.get(GT_POOLS_URL, timeout=15)
+        r = requests.get(GT_POOLS_URL, timeout=10)
         data = r.json().get("data") or []
         return {p["attributes"]["address"].lower(): p["attributes"] for p in data}
     except Exception:
@@ -125,17 +129,79 @@ def fmt_num(v):
     return f"{v:,.2f}"
 
 
-def send(text):
+# --------------------------------------------------------------- telegram
+
+def send(text, kb=None):
     if not CHAT_ID:
         return
+    body = {
+        "chat_id": CHAT_ID,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if kb:
+        body["reply_markup"] = kb
     try:
-        requests.post(f"{TG_API}/sendMessage", json={
-            "chat_id": CHAT_ID,
-            "text": text,
-            "disable_web_page_preview": True,
-        }, timeout=15)
+        requests.post(f"{TG_API}/sendMessage", json=body, timeout=10)
     except Exception as e:
         print(f"telegram send failed: {e}")
+
+
+def edit(message_id, text, kb=None):
+    body = {
+        "chat_id": CHAT_ID,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if kb:
+        body["reply_markup"] = kb
+    try:
+        requests.post(f"{TG_API}/editMessageText", json=body, timeout=10)
+    except Exception:
+        pass
+
+
+def answer_cb(cb_id):
+    try:
+        requests.post(f"{TG_API}/answerCallbackQuery",
+                      json={"callback_query_id": cb_id}, timeout=10)
+    except Exception:
+        pass
+
+
+def menu_kb():
+    toggle = "🔴 Alerts: OFF" if notifications_on else "🟢 Alerts: ON"
+    return {"inline_keyboard": [
+        [{"text": toggle, "callback_data": "toggle"}],
+        [{"text": "💲 Price", "callback_data": "price"},
+         {"text": "📊 Status", "callback_data": "status"}],
+        [{"text": "🔍 EMYA on BscScan",
+          "url": f"https://bscscan.com/token/{TOKEN}"}],
+    ]}
+
+
+def menu_text():
+    return (
+        "⚙️ <b>EMYA LIQUIDITY TRACKER</b>\n\n"
+        f"Alerts: {'🟢 ON' if notifications_on else '🔴 OFF'}\n"
+        f"Pools: 2  ·  PancakeSwap V3 + Uniswap V4\n"
+        f"Scanning: every {POLL_INTERVAL}s"
+    )
+
+
+def status_text():
+    up = int(time.time() - start_time)
+    h, m = up // 3600, (up % 3600) // 60
+    return (
+        "📊 <b>STATUS</b>\n\n"
+        f"Alerts: {'🟢 ON' if notifications_on else '🔴 OFF'}\n"
+        f"Last block scanned: {last_block:,}\n"
+        f"Uptime: {h}h {m}m\n"
+        f"Min alert: {fmt_usd(MIN_ALERT_USD)}"
+    )
 
 
 # ------------------------------------------------------- liquidity math (V4)
@@ -162,98 +228,93 @@ def current_tick(price_quote_per_base):
 
 # ------------------------------------------------------------------ alerts
 
-notifications_on = True
-
-
-def pool_line(stats, pool_key, label):
-    a = stats.get(pool_key)
-    if not a:
-        return f"{label}: stats unavailable"
-    return (f"{label}\n"
-            f"  price {a['token_price_usd']} USD | liquidity {fmt_usd(float(a['reserve_in_usd']))}\n"
-            f"  FDV {fmt_usd(float(a['fdv_usd']))}")
-
-
-def alert(action, pool_name, pool_key, stats, usd, emya_amt, usdt_amt, tx):
+def alert(added, pool_name, pool_key, stats, usd, emya_amt, usdt_amt, tx):
     a = stats.get(pool_key, {})
     price = a.get("token_price_usd", "?")
     fdv = float(a.get("fdv_usd") or 0)
     reserve = float(a.get("reserve_in_usd") or 0)
-    icon = "\U0001F7E2" if action == "ADDED" else "\U0001F534"
+    icon, action = ("🟢", "LIQUIDITY ADDED") if added else ("🔴", "LIQUIDITY REMOVED")
     send(
-        f"{icon} LIQUIDITY {action}\n"
-        f"Pool: {pool_name}\n"
-        f"Amount: ~{fmt_usd(usd)}\n"
-        f"  {fmt_num(emya_amt)} EMYA + {fmt_num(usdt_amt)} USDT\n"
-        f"\n"
-        f"Price: ${price}\n"
-        f"FDV/mcap: {fmt_usd(fdv)}\n"
-        f"Pool liquidity: {fmt_usd(reserve)}\n"
-        f"https://bscscan.com/tx/{tx}"
+        f"{icon} <b>{action}</b> · {pool_name}\n\n"
+        f"<b>≈ {fmt_usd(usd)}</b>\n"
+        f"├ {fmt_num(emya_amt)} EMYA\n"
+        f"└ {fmt_num(usdt_amt)} USDT\n\n"
+        f"Price: <b>${price}</b>\n"
+        f"FDV: {fmt_usd(fdv)}  ·  Pool TVL: {fmt_usd(reserve)}\n\n"
+        f"<a href=\"https://bscscan.com/tx/{tx}\">View transaction</a>",
+        kb={"inline_keyboard": [[
+            {"text": "🔍 View on BscScan", "url": f"https://bscscan.com/tx/{tx}"},
+        ]]},
     )
 
 
 def scan(from_block, to_block):
+    global last_block
     stats = None  # lazy: only hit GeckoTerminal when an event fires
 
-    for log in get_logs(V3_POOL, [[TOPIC_V3_MINT, TOPIC_V3_BURN]], from_block, to_block):
-        if stats is None:
-            stats = get_pool_stats()
-        added = log["topics"][0].lower() == TOPIC_V3_MINT
+    for log in scan_logs(from_block, to_block):
+        addr = log["address"].lower()
         d = log["data"]
-        usdt_amt = word(d, 1) / 10 ** DEC_USDT          # token0 = USDT
-        emya_amt = word(d, 2) / 10 ** DEC_EMYA          # token1 = EMYA
-        a = stats.get(V3_POOL.lower(), {})
-        emya_usd = float(a.get("token_price_usd") or 0)
-        usdt_usd = float(a.get("quote_token_price_usd") or 1)
-        usd = usdt_amt * usdt_usd + emya_amt * emya_usd
-        print(f"V3 {'MINT' if added else 'BURN'}: {fmt_usd(usd)} tx={log['transactionHash']}")
+        tx = log["transactionHash"]
+
+        if addr == V3_POOL.lower():
+            if stats is None:
+                stats = get_pool_stats()
+            added = log["topics"][0].lower() == TOPIC_V3_MINT
+            usdt_amt = word(d, 1) / 10 ** DEC_USDT      # token0 = USDT
+            emya_amt = word(d, 2) / 10 ** DEC_EMYA      # token1 = EMYA
+            a = stats.get(V3_POOL.lower(), {})
+            emya_usd = float(a.get("token_price_usd") or 0)
+            usdt_usd = float(a.get("quote_token_price_usd") or 1)
+            usd = usdt_amt * usdt_usd + emya_amt * emya_usd
+            name, key = "EMYA/USDT (PancakeSwap V3)", V3_POOL.lower()
+
+        elif addr == V4_MANAGER.lower() and \
+                log["topics"][1].lower() == V4_POOL_ID.lower():
+            if stats is None:
+                stats = get_pool_stats()
+            tick_lo, tick_hi, liq_delta = word(d, 0), word(d, 1), word(d, 2)
+            added = liq_delta > 0
+            a = stats.get(V4_POOL_ID.lower(), {})
+            emya_usd = float(a.get("token_price_usd") or 0)
+            usdt_usd = float(a.get("quote_token_price_usd") or 1)
+            t_now = current_tick(float(a.get("base_token_price_quote_token") or 0))
+            amt0, amt1 = v4_amounts(liq_delta, tick_lo, tick_hi, t_now)
+            usdt_amt = amt0 / 10 ** DEC_USDT            # currency0 = USDT
+            emya_amt = amt1 / 10 ** DEC_EMYA            # currency1 = EMYA
+            usd = usdt_amt * usdt_usd + emya_amt * emya_usd
+            name, key = "EMYA/USDT (Uniswap V4)", V4_POOL_ID.lower()
+
+        else:
+            continue
+
+        print(f"{'ADD' if added else 'REMOVE'} {name}: {fmt_usd(usd)} tx={tx}")
         if notifications_on and usd >= MIN_ALERT_USD:
-            alert("ADDED" if added else "REMOVED", "EMYA/USDT (PancakeSwap V3)",
-                  V3_POOL.lower(), stats, usd, emya_amt, usdt_amt,
-                  log["transactionHash"])
+            alert(added, name, key, stats, usd, emya_amt, usdt_amt, tx)
 
-    logs = get_logs(V4_MANAGER, [TOPIC_V4_MODIFY, V4_POOL_ID], from_block, to_block)
-    for log in logs:
-        if stats is None:
-            stats = get_pool_stats()
-        d = log["data"]
-        tick_lo, tick_hi, liq_delta = word(d, 0), word(d, 1), word(d, 2)
-        added = liq_delta > 0
-        a = stats.get(V4_POOL_ID.lower(), {})
-        emya_usd = float(a.get("token_price_usd") or 0)
-        usdt_usd = float(a.get("quote_token_price_usd") or 1)
-        price_q = float(a.get("base_token_price_quote_token") or 0)
-        t_now = current_tick(price_q)
-        amt0, amt1 = v4_amounts(liq_delta, tick_lo, tick_hi, t_now)
-        usdt_amt = amt0 / 10 ** DEC_USDT                # currency0 = USDT
-        emya_amt = amt1 / 10 ** DEC_EMYA                # currency1 = EMYA
-        usd = usdt_amt * usdt_usd + emya_amt * emya_usd
-        print(f"V4 {'ADD' if added else 'REMOVE'}: {fmt_usd(usd)} tx={log['transactionHash']}")
-        if notifications_on and usd >= MIN_ALERT_USD:
-            alert("ADDED" if added else "REMOVED", "EMYA/USDT (Uniswap V4)",
-                  V4_POOL_ID.lower(), stats, usd, emya_amt, usdt_amt,
-                  log["transactionHash"])
+    last_block = to_block
 
 
-# --------------------------------------------------------------- telegram cmds
-
-HELP = (
-    "EMYA liquidity tracker\n"
-    "/on - enable alerts\n"
-    "/off - disable alerts\n"
-    "/price - current price / FDV / pool liquidity\n"
-    "/status - tracker status"
-)
-
+# --------------------------------------------------------------- commands & buttons
 
 def cmd_price():
     stats = get_pool_stats()
     if not stats:
-        send("GeckoTerminal unavailable right now.")
+        send("⚠️ GeckoTerminal unavailable right now.")
         return
-    send(pool_line(stats, V3_POOL.lower(), "EMYA/USDT (PancakeSwap V3)") + "\n\n"
-         + pool_line(stats, V4_POOL_ID.lower(), "EMYA/USDT (Uniswap V4)"))
+    parts = []
+    for key, label in ((V3_POOL.lower(), "PancakeSwap V3"),
+                       (V4_POOL_ID.lower(), "Uniswap V4")):
+        a = stats.get(key)
+        if not a:
+            continue
+        parts.append(
+            f"<b>{label}</b>\n"
+            f"├ Price: <b>${a['token_price_usd']}</b>\n"
+            f"├ FDV: {fmt_usd(float(a['fdv_usd']))}\n"
+            f"└ TVL: {fmt_usd(float(a['reserve_in_usd']))}"
+        )
+    send("💲 <b>EMYA PRICE</b>\n\n" + "\n\n".join(parts))
 
 
 def _save_chat_id(cid):
@@ -271,32 +332,55 @@ def poll_updates(offset):
     global notifications_on, CHAT_ID
     try:
         r = requests.get(f"{TG_API}/getUpdates",
-                         params={"offset": offset, "timeout": 0}, timeout=15)
-        for u in r.json().get("result", []):
-            offset = u["update_id"] + 1
-            msg = u.get("message") or {}
-            chat = str(msg.get("chat", {}).get("id") or "")
-            if not CHAT_ID and chat:
-                CHAT_ID = chat
-                _save_chat_id(chat)
-                print(f"linked chat id {chat}")
-                send("Tracker linked to this chat. Alerts ON.\n" + HELP)
-                continue
+                         params={"offset": offset, "timeout": 0}, timeout=10)
+        updates = r.json().get("result", [])
+    except Exception:
+        return offset
+
+    for u in updates:
+        offset = u["update_id"] + 1
+
+        # ---- inline buttons ----
+        cb = u.get("callback_query")
+        if cb:
+            answer_cb(cb["id"])
+            chat = str((cb.get("message") or {}).get("chat", {}).get("id") or "")
             if chat != str(CHAT_ID):
                 continue
-            cmd = (msg.get("text") or "").strip().lower().split("@")[0]
-            if cmd == "/on":
-                notifications_on = True
-                send("Alerts ON")
-            elif cmd == "/off":
-                notifications_on = False
-                send("Alerts OFF")
-            elif cmd == "/price":
+            mid = cb["message"]["message_id"]
+            data = cb.get("data")
+            if data == "toggle":
+                notifications_on = not notifications_on
+                edit(mid, menu_text(), menu_kb())
+            elif data == "price":
                 cmd_price()
-            elif cmd in ("/start", "/status"):
-                send(HELP + f"\n\nAlerts: {'ON' if notifications_on else 'OFF'}")
-    except Exception:
-        pass
+            elif data == "status":
+                send(status_text(), menu_kb())
+            continue
+
+        # ---- text messages ----
+        msg = u.get("message") or {}
+        chat = str(msg.get("chat", {}).get("id") or "")
+        if not CHAT_ID and chat:
+            CHAT_ID = chat
+            _save_chat_id(chat)
+            print(f"linked chat id {chat}")
+            send(menu_text(), menu_kb())
+            continue
+        if chat != str(CHAT_ID):
+            continue
+
+        cmd = (msg.get("text") or "").strip().lower().split("@")[0]
+        if cmd == "/on":
+            notifications_on = True
+            send("🟢 Alerts ON")
+        elif cmd == "/off":
+            notifications_on = False
+            send("🔴 Alerts OFF")
+        elif cmd == "/price":
+            cmd_price()
+        elif cmd in ("/start", "/menu", "/status"):
+            send(menu_text() if cmd != "/status" else status_text(), menu_kb())
     return offset
 
 
@@ -312,7 +396,7 @@ def main():
     if last is None:
         sys.exit("Could not reach any BSC RPC endpoint")
     print(f"tracking EMYA pools from block {last}")
-    send(f"EMYA liquidity tracker started. Alerts ON.\n{HELP}")
+    send("🚀 <b>EMYA liquidity tracker started</b>\n\n" + menu_text(), menu_kb())
 
     offset = 0
     while True:
