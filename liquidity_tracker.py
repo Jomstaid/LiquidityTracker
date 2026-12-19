@@ -617,6 +617,25 @@ def backfill():
                 if ev:
                     ev["ts"] = block_ts(int(lg["blockNumber"], 16))
                     _push_event(ev)
+
+        # exhaustive verification: resumable walk over the pool's whole life
+        # (free archive RPCs cap windows at ~1000 blocks; out-of-range
+        # mints/burns don't move liquidity(), so only a full sweep catches all)
+        lo = cb or (head - HISTORY_DEPTH)
+        hi = index_floor or head
+        while hi > lo:
+            fb = max(lo, hi - 999)
+            for lg in _scan_window(fb, hi):
+                ev = decode_log(lg, stats)
+                if ev:
+                    ev["ts"] = block_ts(ev["block"])
+                    _push_event(ev)
+            index_floor = fb - 1
+            hi = fb - 1
+            if (head - index_floor) % 100_000 < 1_000:
+                save_state()
+                pct = 100 * (head - index_floor) / (head - lo)
+                print(f"deep indexing... {pct:.0f}% ({len(events)} events)")
         index_done = True
 
     events.sort(key=lambda e: e["block"], reverse=True)
