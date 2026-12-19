@@ -1,14 +1,14 @@
-# EMYA Liquidity Tracker
+# Token Liquidity Tracker
 
 Telegram bot that watches the on-chain liquidity pools of
-[EMYA](https://bscscan.com/token/0xEF7249d409952CAa610364f886F3850cb8E801e4)
+[Token](https://bscscan.com/token/0xEF7249d409952CAa610364f886F3850cb8E801e4)
 `0xEF7249d409952CAa610364f886F3850cb8E801e4` (BSC) and alerts you the moment
 liquidity is **added** or **removed**.
 
 ## What each alert shows
 
 - USD value of liquidity added/removed (exact amounts decoded from the event)
-- Token amounts (EMYA + USDT)
+- Token amounts (token + USDT)
 - Current token price
 - FDV / market cap
 - Total pool liquidity
@@ -18,8 +18,8 @@ liquidity is **added** or **removed**.
 
 | Pool | Address | Events |
 |------|---------|--------|
-| PancakeSwap V3 EMYA/USDT 1% | `0x3c38f5ca45b34620cee7bcdf0fd457ff51240f6b` | `Mint` / `Burn` |
-| Uniswap V4 EMYA/USDT 87% | poolId `0x112836...f1a3c` | `ModifyLiquidity` on PoolManager `0x28e2Ea090877bF75740558f6BFB36A5ffeE9e9dF` |
+| PancakeSwap V3 TOKEN/USDT 1% | `0x3c38f5ca45b34620cee7bcdf0fd457ff51240f6b` | `Mint` / `Burn` |
+| Uniswap V4 TOKEN/USDT 87% | poolId `0x112836...f1a3c` | `ModifyLiquidity` on PoolManager `0x28e2Ea090877bF75740558f6BFB36A5ffeE9e9dF` |
 
 ## Setup
 
@@ -44,9 +44,9 @@ and saves your chat id to `.env`.
 `tracker.log`. To start it every time you log into Windows:
 
 ```bat
-schtasks /create /tn "EmyaLiquidityTracker" /sc onlogon /tr "cmd /c start /min \"\" \"C:\path\to\run_bot.bat\"" /f
-schtasks /run /tn EmyaLiquidityTracker   :: start it now
-schtasks /delete /tn EmyaLiquidityTracker /f   :: uninstall
+schtasks /create /tn "TokenLiquidityTracker" /sc onlogon /tr "cmd /c start /min \"\" \"C:\path\to\run_bot.bat\"" /f
+schtasks /run /tn TokenLiquidityTracker   :: start it now
+schtasks /delete /tn TokenLiquidityTracker /f   :: uninstall
 ```
 
 Note: it starts on Windows **login**. For true always-on (no login), run it
@@ -60,7 +60,7 @@ in one message (status + both pool prices) with buttons:
 - **🔄 Refresh** — update the dashboard in place
 - **📜 History** — last 10 liquidity add/remove events with dates + tx links
 - **🧪 Test alert** — send a demo liquidity alert (not saved to history)
-- **🔍 EMYA on BscScan** — token page
+- **🔍 Token on BscScan** — token page
 
 Commands also work: `/price` `/status` `/on` `/off`.
 

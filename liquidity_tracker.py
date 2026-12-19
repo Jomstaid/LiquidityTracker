@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-EMYA liquidity tracker.
+Token liquidity tracker.
 
 Watches the token's liquidity pools on BSC for on-chain liquidity
 add/remove events and sends a Telegram alert with the USD amount,
 current token price and market cap (FDV).
 
 Tracked pools:
-  - PancakeSwap V3  EMYA/USDT 1%   (Mint / Burn events on the pool contract)
-  - Uniswap V4      EMYA/USDT 87%  (ModifyLiquidity events on the PoolManager)
+  - PancakeSwap V3  {SYM}/USDT 1%   (Mint / Burn events on the pool contract)
+  - Uniswap V4      {SYM}/USDT 87%  (ModifyLiquidity events on the PoolManager)
 
 On first start it walks the chain back to index the pools' liquidity
 history (cached in state.json), so the dashboard shows the real last
@@ -51,16 +51,17 @@ TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 # ------------------------------------------------------------------ chain data
 
-TOKEN = "0xEF7249d409952CAa610364f886F3850cb8E801e4"   # EMYA
+TOKEN = "0xEF7249d409952CAa610364f886F3850cb8E801e4"   # token address
+SYM = os.environ.get("TOKEN_SYMBOL", "TOKEN")
 USDT = "0x55d398326f99059ff775485246999027b3197955"
-DEC_EMYA, DEC_USDT = 18, 18
+DEC_TOK, DEC_USDT = 18, 18
 
 V3_POOL = "0x3c38f5ca45b34620cee7bcdf0fd457ff51240f6b"       # PancakeSwap V3
 V4_POOL_ID = "0x112836cabf9f6a6121aeaf3e4a08536ee8c542bd4f346924dc5521f6126f1a3c"
 V4_MANAGER = "0x28e2Ea090877bF75740558f6BFB36A5ffeE9e9dF"    # Uniswap V4 PoolManager
 PCS_V2_FACTORY = "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73"  # PancakeSwap V2
 PCS_V3_FACTORY = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"  # PancakeSwap V3
-EMYA_PAD = "0x000000000000000000000000" + TOKEN[2:].lower()
+TOK_PAD = "0x000000000000000000000000" + TOKEN[2:].lower()
 
 # event topic hashes (keccak256 of the event signature)
 TOPIC_V3_MINT = "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde"
@@ -93,7 +94,7 @@ last_block = 0
 start_time = time.time()
 
 STATE_FILE = "state.json"
-events = []                 # liquidity events, newest first: {added, usd, emya, usdt, tx, block, ts, pool, pool_key}
+events = []                 # liquidity events, newest first: {added, usd, tok, usdt, tx, block, ts, pool, pool_key}
 scanned_head = 0            # highest block scanned for live events
 index_floor = 0             # deepest block reached by the history indexer
 index_done = False          # True once the whole history range was walked
@@ -104,6 +105,11 @@ def load_state():
     try:
         d = json.load(open(STATE_FILE, encoding="utf-8"))
         events = d.get("events") or []
+        for e in events:
+            if "tok" not in e:
+                for k in list(e):
+                    if k.startswith("em"):
+                        e["tok"] = e.pop(k)
         scanned_head = int(d.get("scanned_head") or 0)
         index_floor = int(d.get("index_floor") or 0)
         index_done = bool(d.get("index_done"))
@@ -176,6 +182,43 @@ def get_logs_adaptive(fb, tb):
         logs += res
         pos = end + 1
     return logs
+
+
+V3_LIQ_SELECTOR = "0x1a686502"   # liquidity()
+
+
+def _pool_liquidity(block, tries=6):
+    """Archive eth_call of the V3 pool's active liquidity at a block."""
+    for i in range(tries):
+        r = rpc("eth_call", [{"to": V3_POOL, "data": V3_LIQ_SELECTOR},
+                             hex(block)], urls=ARCHIVE_RPCS)
+        if r is not None:
+            return int(r, 16) if r != "0x" else 0
+        time.sleep(1.5 * (i + 1))
+    return None
+
+
+def _liquidity_transitions(lo, hi, samples=32):
+    """Blocks where the V3 pool's active liquidity() changed (Mint/Burn or
+    tick crossings). Bisection: ~samples + ~22 calls per transition."""
+    pts = [lo + i * (hi - lo) // samples for i in range(samples + 1)]
+    vals = [_pool_liquidity(b) for b in pts]
+    trans = []
+    for i in range(len(pts) - 1):
+        a, c, va, vc = pts[i], pts[i + 1], vals[i], vals[i + 1]
+        if va is None or vc is None or va == vc:
+            continue
+        while c - a > 1:
+            m = (a + c) // 2
+            vm = _pool_liquidity(m)
+            if vm is None:
+                break           # RPC exhausted; give up on this interval
+            if vm == va:
+                a = m
+            else:
+                c = m
+        trans.append(c)
+    return trans
 
 
 def scan_logs(from_block, to_block):
@@ -277,7 +320,7 @@ def dashboard_text():
     up = int(time.time() - start_time)
     h, m = up // 3600, (up % 3600) // 60
     parts = [
-        "⚙️ <b>EMYA LIQUIDITY TRACKER</b>\n",
+        f"⚙️ <b>{SYM} LIQUIDITY TRACKER</b>\n",
         f"🟢 Alerts ON   ·   every {POLL_INTERVAL}s   ·   block {last_block:,}",
         f"Uptime: {h}h {m}m\n",
     ]
@@ -352,10 +395,10 @@ def v4_amounts(liquidity_delta, tick_lower, tick_upper, tick_now):
 
 
 def current_tick(price_quote_per_base):
-    """Pool tick from the human price of currency1 (EMYA) in currency0 (USDT)."""
+    """Pool tick from the human price of currency1 (token) in currency0 (USDT)."""
     if not price_quote_per_base or price_quote_per_base <= 0:
         return 0
-    raw = price_quote_per_base * 10 ** (DEC_EMYA - DEC_USDT)
+    raw = price_quote_per_base * 10 ** (DEC_TOK - DEC_USDT)
     return math.log(raw) / math.log(1.0001)
 
 
@@ -368,7 +411,7 @@ def decode_log(log, stats):
     if addr == V3_POOL.lower():
         added = log["topics"][0].lower() == TOPIC_V3_MINT
         usdt_amt = word(d, 1) / 10 ** DEC_USDT          # token0 = USDT
-        emya_amt = word(d, 2) / 10 ** DEC_EMYA          # token1 = EMYA
+        tok_amt = word(d, 2) / 10 ** DEC_TOK          # token1
         pool_key, name = V3_POOL.lower(), "PancakeSwap V3"
     elif addr == V4_MANAGER.lower() and \
             len(log["topics"]) > 1 and log["topics"][1].lower() == V4_POOL_ID.lower():
@@ -379,16 +422,16 @@ def decode_log(log, stats):
         t_now = current_tick(float(a.get("base_token_price_quote_token") or 0))
         amt0, amt1 = v4_amounts(liq_delta, tick_lo, tick_hi, t_now)
         usdt_amt = amt0 / 10 ** DEC_USDT                # currency0 = USDT
-        emya_amt = amt1 / 10 ** DEC_EMYA                # currency1 = EMYA
+        tok_amt = amt1 / 10 ** DEC_TOK                # currency1
     else:
         return None
     a = stats.get(pool_key, {})
-    emya_usd = float(a.get("token_price_usd") or 0)
+    tok_usd = float(a.get("token_price_usd") or 0)
     usdt_usd = float(a.get("quote_token_price_usd") or 1)
     return {
         "added": added,
-        "usd": usdt_amt * usdt_usd + emya_amt * emya_usd,
-        "emya": emya_amt, "usdt": usdt_amt,
+        "usd": usdt_amt * usdt_usd + tok_amt * tok_usd,
+        "tok": tok_amt, "usdt": usdt_amt,
         "tx": log["transactionHash"],
         "block": int(log["blockNumber"], 16),
         "pool": name, "pool_key": pool_key,
@@ -516,23 +559,16 @@ def backfill():
                 if ev:
                     ev["ts"] = ts
                     _push_event(ev)
-        # thorough verification walk (SQD coverage has gaps), resumable
-        lo = head - HISTORY_DEPTH
-        hi = index_floor or head
-        while hi > lo:
-            fb = max(lo, hi - 200_000)
-            wins = [(a, min(a + 998, hi)) for a in range(fb, hi + 1, 999)]
-            wins.reverse()
-            with ThreadPoolExecutor(3) as ex:
-                for wlogs in ex.map(lambda w: _scan_window(*w), wins):
-                    _ts_logs(wlogs, stats)
-            events.sort(key=lambda e: e["block"], reverse=True)
-            del events[20:]
-            index_floor = fb - 1
-            save_state()
-            pct = 100 * (head - fb) / (head - lo)
-            print(f"indexing history... {pct:.0f}% ({len(events)} events)")
-            hi = fb - 1
+        # targeted indexing: bisect the pool's liquidity() across history to
+        # find blocks where it changed, then pull logs only at those blocks
+        trans = _liquidity_transitions(head - HISTORY_DEPTH, head)
+        print(f"{len(trans)} liquidity transitions found")
+        for tb in trans:
+            for lg in get_logs_adaptive(max(0, tb - 3), tb + 3):
+                ev = decode_log(lg, stats)
+                if ev:
+                    ev["ts"] = block_ts(int(lg["blockNumber"], 16))
+                    _push_event(ev)
         index_done = True
 
     events.sort(key=lambda e: e["block"], reverse=True)
@@ -571,7 +607,7 @@ def alert(ev, stats, test=False):
     send(
         f"{icon} <b>{action}</b> · {ev['pool']}\n\n"
         f"<b>{sign}≈ {fmt_usd(ev['usd'])}</b>\n"
-        f"├ {fmt_num(ev['emya'])} EMYA\n"
+        f"├ {fmt_num(ev['tok'])} {SYM}\n"
         f"└ {fmt_num(ev['usdt'])} USDT\n\n"
         f"Price: <b>${price}</b>\n"
         f"FDV: {fmt_usd(fdv)}  ·  Pool TVL: {fmt_usd(reserve)}\n\n"
@@ -583,17 +619,17 @@ def alert(ev, stats, test=False):
 
 
 def factory_logs(fb, tb):
-    """PairCreated/PoolCreated events on the PancakeSwap factories with EMYA
+    """PairCreated/PoolCreated events on the PancakeSwap factories with {SYM}
     as token0 or token1 -> a new (real) pool being deployed."""
     out = []
     for q in (
-        {"address": PCS_V2_FACTORY, "topics": [TOPIC_PAIR_CREATED, EMYA_PAD],
+        {"address": PCS_V2_FACTORY, "topics": [TOPIC_PAIR_CREATED, TOK_PAD],
          "fromBlock": hex(fb), "toBlock": hex(tb)},
-        {"address": PCS_V2_FACTORY, "topics": [TOPIC_PAIR_CREATED, None, EMYA_PAD],
+        {"address": PCS_V2_FACTORY, "topics": [TOPIC_PAIR_CREATED, None, TOK_PAD],
          "fromBlock": hex(fb), "toBlock": hex(tb)},
-        {"address": PCS_V3_FACTORY, "topics": [TOPIC_POOL_CREATED, EMYA_PAD],
+        {"address": PCS_V3_FACTORY, "topics": [TOPIC_POOL_CREATED, TOK_PAD],
          "fromBlock": hex(fb), "toBlock": hex(tb)},
-        {"address": PCS_V3_FACTORY, "topics": [TOPIC_POOL_CREATED, None, EMYA_PAD],
+        {"address": PCS_V3_FACTORY, "topics": [TOPIC_POOL_CREATED, None, TOK_PAD],
          "fromBlock": hex(fb), "toBlock": hex(tb)},
     ):
         r = rpc("eth_getLogs", [q])
@@ -614,7 +650,7 @@ def scan(fb, tb):
         pair = "0x" + (d[88:128] if is_v3 else d[24:64])
         print(f"NEW POOL {dex} {pair} tx={log['transactionHash']}")
         send(
-            f"🆕 <b>NEW EMYA POOL CREATED</b>\n\n"
+            f"🆕 <b>NEW {SYM} POOL CREATED</b>\n\n"
             f"{dex} pair: <code>{pair}</code>\n\n"
             f"Watch for liquidity being added.\n"
             f"<a href=\"https://bscscan.com/tx/{log['transactionHash']}\">View transaction</a>",
@@ -658,7 +694,7 @@ def cmd_price():
             f"├ FDV: {fmt_usd(float(a['fdv_usd']))}\n"
             f"└ TVL: {fmt_usd(float(a['reserve_in_usd']))}"
         )
-    send("💲 <b>EMYA PRICE</b>\n\n" + "\n\n".join(parts))
+    send(f"💲 <b>{SYM} PRICE</b>\n\n" + "\n\n".join(parts))
 
 
 def _save_chat_id(cid):
@@ -701,9 +737,9 @@ def poll_updates(offset):
             elif data == "history":
                 send(history_text(), menu_kb())
             elif data == "test":
-                alert({"added": True, "usd": 12450.0, "emya": 340_000.0,
+                alert({"added": True, "usd": 12450.0, "tok": 340_000.0,
                        "usdt": 6230.0, "tx": "0x" + "0" * 64,
-                       "pool": "EMYA/USDT (PancakeSwap V3)",
+                       "pool": f"{SYM}/USDT (PancakeSwap V3)",
                        "pool_key": V3_POOL.lower()},
                       get_pool_stats(), test=True)
             elif data == "status":
@@ -765,7 +801,7 @@ def main():
         fill_gap(last)
 
     last_block = last
-    print(f"tracking EMYA pools from block {last}")
+    print(f"tracking {SYM} pools from block {last}")
     send(dashboard_text(), menu_kb())
 
     offset = 0
