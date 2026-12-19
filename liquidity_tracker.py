@@ -221,6 +221,47 @@ def _liquidity_transitions(lo, hi, samples=32):
     return trans
 
 
+def _creation_block(lo, hi):
+    """First block where the pool contract has code (binary search)."""
+    def has_code(b):
+        for _ in range(6):
+            r = rpc("eth_getCode", [V3_POOL, hex(b)], urls=ARCHIVE_RPCS)
+            if r is not None:
+                return len(r) > 4
+            time.sleep(1.5)
+        return None
+    if has_code(lo):
+        return lo
+    while hi - lo > 1:
+        m = (lo + hi) // 2
+        c = has_code(m)
+        if c is None:
+            continue
+        if c:
+            hi = m
+        else:
+            lo = m
+    return hi
+
+
+def _block_pool_logs(block, tries=6):
+    """Pool-emitted logs in one block via eth_getBlockReceipts — works on
+    archive nodes even when ranged eth_getLogs is rate-limited."""
+    for i in range(tries):
+        res = rpc("eth_getBlockReceipts", [hex(block)], urls=ARCHIVE_RPCS)
+        if res is not None:
+            out = []
+            for r_ in res:
+                for lg in r_.get("logs", []):
+                    if lg["address"].lower() in (V3_POOL.lower(),
+                                                 V4_MANAGER.lower()):
+                        lg["transactionHash"] = r_.get("transactionHash")
+                        out.append(lg)
+            return out
+        time.sleep(1.5 * (i + 1))
+    return []
+
+
 def scan_logs(from_block, to_block):
     """Live-scan variant: clamp range (1rpc only allows 50 blocks)."""
     if to_block - from_block > 50:
@@ -410,8 +451,11 @@ def decode_log(log, stats):
     d = log["data"]
     if addr == V3_POOL.lower():
         added = log["topics"][0].lower() == TOPIC_V3_MINT
-        usdt_amt = word(d, 1) / 10 ** DEC_USDT          # token0 = USDT
-        tok_amt = word(d, 2) / 10 ** DEC_TOK          # token1
+        # PCS V3 Mint data = (sender, amount, amount0, amount1): sender is
+        # non-indexed so amounts sit at words 2-3; Burn has no sender word.
+        off = 1 if added else 0
+        usdt_amt = word(d, 1 + off) / 10 ** DEC_USDT    # token0 = USDT
+        tok_amt = word(d, 2 + off) / 10 ** DEC_TOK    # token1
         pool_key, name = V3_POOL.lower(), "PancakeSwap V3"
     elif addr == V4_MANAGER.lower() and \
             len(log["topics"]) > 1 and log["topics"][1].lower() == V4_POOL_ID.lower():
@@ -563,8 +607,12 @@ def backfill():
         # find blocks where it changed, then pull logs only at those blocks
         trans = _liquidity_transitions(head - HISTORY_DEPTH, head)
         print(f"{len(trans)} liquidity transitions found")
-        for tb in trans:
-            for lg in get_logs_adaptive(max(0, tb - 3), tb + 3):
+        check = list(trans)
+        cb = _creation_block(head - HISTORY_DEPTH, head)
+        if cb:                      # creation mint can sit out-of-range,
+            check += list(range(cb, cb + 10))   # invisible to liquidity()
+        for tb in check:
+            for lg in _block_pool_logs(tb):
                 ev = decode_log(lg, stats)
                 if ev:
                     ev["ts"] = block_ts(int(lg["blockNumber"], 16))
