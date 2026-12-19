@@ -123,9 +123,11 @@ def load_state():
 
 def save_state():
     try:
+        tmp = STATE_FILE + ".tmp"
         json.dump({"events": events[:20], "scanned_head": scanned_head,
                    "index_floor": index_floor, "index_done": index_done},
-                  open(STATE_FILE, "w", encoding="utf-8"))
+                  open(tmp, "w", encoding="utf-8"))
+        os.replace(tmp, STATE_FILE)      # atomic: no torn writes on crash
     except Exception:
         pass
 
@@ -318,12 +320,15 @@ def send(text, kb=None):
     }
     if kb:
         body["reply_markup"] = kb
-    try:
-        r = requests.post(f"{TG_API}/sendMessage", json=body, timeout=10)
-        return (r.json().get("result") or {}).get("message_id")
-    except Exception as e:
-        print(f"telegram send failed: {e}")
-        return None
+    for attempt in range(3):
+        try:
+            r = requests.post(f"{TG_API}/sendMessage", json=body, timeout=10)
+            return (r.json().get("result") or {}).get("message_id")
+        except Exception as e:
+            if attempt == 2:
+                print(f"telegram send failed: {e}")
+            time.sleep(2 * (attempt + 1))
+    return None
 
 
 def edit(message_id, text, kb=None):
@@ -881,6 +886,9 @@ def poll_updates(offset):
     return offset
 
 
+_scan_alive = {"t": time.time(), "saved": 0.0}
+
+
 def scanner(last):
     """Continuous fast block scan; runs beside the Telegram loop so alerts
     are independent of button traffic."""
@@ -893,6 +901,10 @@ def scanner(last):
                 last = latest
                 scanned_head = latest
                 last_block = latest
+            _scan_alive["t"] = time.time()
+            if _scan_alive["t"] - _scan_alive["saved"] > 60:
+                save_state()          # keep resume point fresh for crashes
+                _scan_alive["saved"] = _scan_alive["t"]
         except Exception as e:
             print(f"scan error: {e}")
         fresh_stats()                 # keep cache warm for instant alerts
@@ -901,8 +913,21 @@ def scanner(last):
 
 # --------------------------------------------------------------------- main
 
+def _single_instance():
+    """Hold a local socket; a second bot instance exits instead of
+    double-alerting."""
+    import socket
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 49037))
+        return s
+    except OSError:
+        sys.exit("another instance is already running")
+
+
 def main():
     global last_block, scanned_head
+    _INSTANCE = _single_instance()
     if not BOT_TOKEN:
         sys.exit("Set BOT_TOKEN in .env (see .env.example)")
     if not CHAT_ID:
@@ -932,7 +957,17 @@ def main():
 
     offset = 0
     while True:
-        offset = poll_updates(offset)   # wakes instantly on button/command
+        try:
+            offset = poll_updates(offset)   # wakes instantly on button/command
+        except Exception as e:
+            print(f"tg loop error: {e}")
+            time.sleep(3)
+        # watchdog: relaunch the scanner if it ever stalls or dies
+        if time.time() - _scan_alive["t"] > 120:
+            print("watchdog: scanner stalled, restarting it")
+            _scan_alive["t"] = time.time()
+            threading.Thread(target=scanner, args=(scanned_head or 0,),
+                             daemon=True).start()
 
 
 if __name__ == "__main__":
