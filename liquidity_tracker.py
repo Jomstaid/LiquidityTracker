@@ -43,7 +43,11 @@ _load_env()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "8"))
+SCAN_INTERVAL = float(os.environ.get("SCAN_INTERVAL")
+                      or os.environ.get("POLL_INTERVAL", "2"))
+POLL_INTERVAL = SCAN_INTERVAL          # legacy name kept for dashboard text
+STATS_TTL = 90                          # seconds before pool stats refresh
+_stats_cache = {"t": 0.0, "data": {}}
 MIN_ALERT_USD = float(os.environ.get("MIN_ALERT_USD", "0"))
 BSCSCAN_KEY = os.environ.get("BSCSCAN_API_KEY", "")   # optional: instant history index
 
@@ -357,12 +361,12 @@ def menu_kb():
 
 def dashboard_text():
     """Single all-in-one panel: status + both pool prices + last liquidity tx."""
-    stats = get_pool_stats()
+    stats = fresh_stats()
     up = int(time.time() - start_time)
     h, m = up // 3600, (up % 3600) // 60
     parts = [
         f"⚙️ <b>{SYM} LIQUIDITY TRACKER</b>\n",
-        f"🟢 Alerts ON   ·   every {POLL_INTERVAL}s   ·   block {last_block:,}",
+        f"🟢 Alerts ON   ·   every {SCAN_INTERVAL:g}s   ·   block {last_block:,}",
         f"Uptime: {h}h {m}m\n",
     ]
     for key, label in ((V3_POOL.lower(), "PancakeSwap V3"),
@@ -683,6 +687,19 @@ def fill_gap(to_block):
 
 # ------------------------------------------------------------------ alerts
 
+def fresh_stats(force=False):
+    """Pool stats cached STATS_TTL seconds so alerts send without waiting
+    on GeckoTerminal."""
+    if force or time.time() - _stats_cache["t"] > STATS_TTL:
+        try:
+            s = get_pool_stats()
+            if s:
+                _stats_cache["t"], _stats_cache["data"] = time.time(), s
+        except Exception:
+            pass
+    return _stats_cache["data"]
+
+
 def alert(ev, stats, test=False):
     a = stats.get(ev["pool_key"], {})
     price = a.get("token_price_usd", "?")
@@ -750,7 +767,7 @@ def scan(fb, tb):
 
     for log in scan_logs(fb, tb):
         if stats is None:
-            stats = get_pool_stats()
+            stats = fresh_stats()
         ev = decode_log(log, stats)
         if not ev:
             continue
@@ -766,7 +783,7 @@ def scan(fb, tb):
 # --------------------------------------------------------------- commands & buttons
 
 def cmd_price():
-    stats = get_pool_stats()
+    stats = fresh_stats()
     if not stats:
         send("⚠️ GeckoTerminal unavailable right now.")
         return
@@ -797,12 +814,12 @@ def _save_chat_id(cid):
 
 
 def poll_updates(offset):
-    """Long-poll: waits up to POLL_INTERVAL, returns instantly on input."""
+    """Long-poll: server holds the request and returns instantly on input."""
     global notifications_on, CHAT_ID
     try:
         r = requests.get(f"{TG_API}/getUpdates",
-                         params={"offset": offset, "timeout": POLL_INTERVAL},
-                         timeout=POLL_INTERVAL + 10)
+                         params={"offset": offset, "timeout": 25},
+                         timeout=35)
         updates = r.json().get("result", [])
     except Exception:
         time.sleep(2)
@@ -829,7 +846,7 @@ def poll_updates(offset):
                        "usdt": 6230.0, "tx": "0x" + "0" * 64,
                        "pool": f"{SYM}/USDT (PancakeSwap V3)",
                        "pool_key": V3_POOL.lower()},
-                      get_pool_stats(), test=True)
+                      fresh_stats(), test=True)
             elif data == "status":
                 send(status_text(), menu_kb())
             continue
@@ -864,6 +881,24 @@ def poll_updates(offset):
     return offset
 
 
+def scanner(last):
+    """Continuous fast block scan; runs beside the Telegram loop so alerts
+    are independent of button traffic."""
+    global scanned_head, last_block
+    while True:
+        try:
+            latest = block_number()
+            if latest and latest > last:
+                scan(last + 1, latest)
+                last = latest
+                scanned_head = latest
+                last_block = latest
+        except Exception as e:
+            print(f"scan error: {e}")
+        fresh_stats()                 # keep cache warm for instant alerts
+        time.sleep(SCAN_INTERVAL)
+
+
 # --------------------------------------------------------------------- main
 
 def main():
@@ -878,6 +913,7 @@ def main():
     if last is None:
         sys.exit("Could not reach any BSC RPC endpoint")
 
+    fresh_stats(force=True)
     if not index_done:
         scanned_head = last              # blocks above this are live-scanned
         send("⏳ Indexing liquidity history in background (free archive RPC, "
@@ -892,14 +928,11 @@ def main():
     print(f"tracking {SYM} pools from block {last}")
     send(dashboard_text(), menu_kb())
 
+    threading.Thread(target=scanner, args=(last,), daemon=True).start()
+
     offset = 0
     while True:
-        offset = poll_updates(offset)   # paces the loop; wakes instantly on input
-        latest = block_number()
-        if latest and latest > last:
-            scan(last + 1, latest)
-            last = latest
-            scanned_head = latest
+        offset = poll_updates(offset)   # wakes instantly on button/command
 
 
 if __name__ == "__main__":
